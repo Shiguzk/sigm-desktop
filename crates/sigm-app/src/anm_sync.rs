@@ -33,11 +33,39 @@ pub struct LayerStatus {
     pub age_seconds: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryIssueKind {
+    MissingFile,
+    CorruptFile,
+    HashMismatch,
+    VersionMismatch,
+}
+
+impl RecoveryIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecoveryIssueKind::MissingFile => "faltante",
+            RecoveryIssueKind::CorruptFile => "corrupto",
+            RecoveryIssueKind::HashMismatch => "hash",
+            RecoveryIssueKind::VersionMismatch => "version",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerRecoveryIssue {
+    pub layer_id: String,
+    pub kind: RecoveryIssueKind,
+    pub detail: String,
+    pub resync_marked: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub staging_removed: usize,
     pub orphans_removed: usize,
     pub migrated_legacy: usize,
+    pub issues: Vec<LayerRecoveryIssue>,
 }
 
 pub fn content_version(raw: &[u8]) -> String {
@@ -136,15 +164,15 @@ impl AnmStore {
         let name = format!("{layer_id}.{version_id}.geojson");
         let dest = self.layers_dir.join(&name);
         if dest.exists() {
-            let _ = fs::remove_file(&tmp);
-            let existing = fs::metadata(&dest)?.len();
-            if existing == raw.len() as u64 {
+            let same = fs::read(&dest).is_ok_and(|existing| existing == raw);
+            if same {
+                let _ = fs::remove_file(&tmp);
                 return Ok(name);
             }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("la versión {name} ya existe con otro tamaño"),
-            ));
+            if let Err(error) = fs::remove_file(&dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(error);
+            }
         }
         if let Err(error) = fs::rename(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);
@@ -163,12 +191,91 @@ impl AnmStore {
     pub fn load_geojson(&self, db: &Db, layer_id: &str) -> Option<GeoCollection> {
         match db.layer_sync(layer_id) {
             Ok(Some(state)) => {
+                if state.availability != LayerAvailability::Available {
+                    return None;
+                }
                 let file = state.data_file?;
                 read_collection(&self.layers_dir.join(file))
             }
             Ok(None) => read_collection(&self.legacy_path(layer_id)),
             Err(_) => None,
         }
+    }
+
+    fn verify_layer_file(
+        &self,
+        state: &LayerSyncState,
+    ) -> std::result::Result<(), (RecoveryIssueKind, String)> {
+        let Some(data_file) = state.data_file.as_deref() else {
+            if state.availability == LayerAvailability::Available || state.last_success_at.is_some()
+            {
+                return Err((
+                    RecoveryIssueKind::VersionMismatch,
+                    "estado sin archivo de datos asociado".to_string(),
+                ));
+            }
+            return Ok(());
+        };
+        let Some(version_id) = state.version_id.as_deref() else {
+            return Err((
+                RecoveryIssueKind::VersionMismatch,
+                format!("el archivo {data_file} no tiene version_id asociado"),
+            ));
+        };
+        if !valid_file_name(data_file) {
+            return Err((
+                RecoveryIssueKind::VersionMismatch,
+                format!("nombre de archivo inválido: {data_file}"),
+            ));
+        }
+        let expected = format!("{}.{}.geojson", state.layer_id, version_id);
+        if data_file != expected {
+            return Err((
+                RecoveryIssueKind::VersionMismatch,
+                format!(
+                    "el archivo {data_file} no corresponde a la versión {version_id} (se esperaba {expected})"
+                ),
+            ));
+        }
+        let path = self.layers_dir.join(data_file);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err((
+                    RecoveryIssueKind::MissingFile,
+                    format!("el archivo {data_file} no existe"),
+                ));
+            }
+            Err(error) => {
+                return Err((
+                    RecoveryIssueKind::CorruptFile,
+                    format!("no se pudo leer {data_file}: {error}"),
+                ));
+            }
+        };
+        let collection: GeoCollection = match serde_json::from_slice(&raw) {
+            Ok(collection) => collection,
+            Err(error) => {
+                return Err((
+                    RecoveryIssueKind::CorruptFile,
+                    format!("{data_file} no contiene GeoJSON válido: {error}"),
+                ));
+            }
+        };
+        if let Err(error) = validate_collection(&collection) {
+            return Err((
+                RecoveryIssueKind::CorruptFile,
+                format!("{data_file} contiene geometrías inválidas: {error}"),
+            ));
+        }
+        let actual = content_version(&raw);
+        if actual != version_id {
+            return Err((
+                RecoveryIssueKind::HashMismatch,
+                format!("{data_file} tiene hash {actual}, se esperaba {version_id}"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn recover(&self, db: &Db) -> std::io::Result<RecoveryReport> {
@@ -189,11 +296,42 @@ impl AnmStore {
             }
         }
 
-        let referenced: BTreeSet<String> = db
+        let states = db
             .all_layer_sync()
-            .map_err(|error| std::io::Error::other(error.to_string()))?
-            .into_iter()
-            .filter_map(|state| state.data_file)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        for state in &states {
+            match self.verify_layer_file(state) {
+                Ok(()) => {
+                    if db
+                        .layer_resync_reason(&state.layer_id)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?
+                        .is_some()
+                    {
+                        db.clear_layer_resync(&state.layer_id)
+                            .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    }
+                }
+                Err((kind, detail)) => {
+                    let reason = format!(
+                        "Resincronización requerida por archivo {}: {detail}",
+                        kind.as_str()
+                    );
+                    let resync_marked = db
+                        .mark_layer_resync(&state.layer_id, &reason)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    report.issues.push(LayerRecoveryIssue {
+                        layer_id: state.layer_id.clone(),
+                        kind,
+                        detail,
+                        resync_marked,
+                    });
+                }
+            }
+        }
+
+        let referenced: BTreeSet<String> = states
+            .iter()
+            .filter_map(|state| state.data_file.clone())
             .collect();
         if let Ok(entries) = fs::read_dir(&self.layers_dir) {
             for entry in entries.flatten() {
@@ -239,7 +377,36 @@ impl AnmStore {
             if count == 0 {
                 continue;
             }
-            let raw = fs::read(&legacy_file)?;
+            let raw = match fs::read(&legacy_file) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    report.issues.push(LayerRecoveryIssue {
+                        layer_id: def.id.to_string(),
+                        kind: RecoveryIssueKind::CorruptFile,
+                        detail: format!(
+                            "no se pudo leer el archivo legado {}: {error}",
+                            legacy_file.display()
+                        ),
+                        resync_marked: false,
+                    });
+                    continue;
+                }
+            };
+            let legacy_valid = serde_json::from_slice::<GeoCollection>(&raw)
+                .ok()
+                .is_some_and(|collection| validate_collection(&collection).is_ok());
+            if !legacy_valid {
+                report.issues.push(LayerRecoveryIssue {
+                    layer_id: def.id.to_string(),
+                    kind: RecoveryIssueKind::CorruptFile,
+                    detail: format!(
+                        "el archivo legado {} no contiene GeoJSON válido; no se migra",
+                        legacy_file.display()
+                    ),
+                    resync_marked: false,
+                });
+                continue;
+            }
             let version = content_version(&raw);
             let data_file = self.prepare_file(def.id, &version, &raw)?;
             let synced_at = legacy_status
@@ -560,10 +727,9 @@ fn fail_layer(db: &Db, def: &AnmLayerDef, message: &str) -> bool {
         attempted_at = unix_millis_to_iso_datetime(millis + 1000);
     }
     let _ = db.record_layer_failure(def.id, BASE_URL, &attempted_at, message);
-    db.layer_sync(def.id)
-        .ok()
-        .flatten()
-        .is_some_and(|state| state.last_success_at.is_some())
+    db.layer_sync(def.id).ok().flatten().is_some_and(|state| {
+        state.last_success_at.is_some() && state.availability == LayerAvailability::Available
+    })
 }
 
 pub fn run_sync(
@@ -1225,6 +1391,411 @@ mod tests {
         assert!(dir.join("data/anm/layers").join(&file).exists());
         let report = store.recover(&db).expect("recover idempotente");
         assert_eq!(report.migrated_legacy, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn publish_test_layer(store: &AnmStore, db: &Db, layer_id: &str, raw: &[u8]) -> String {
+        let version = content_version(raw);
+        let file = store
+            .prepare_file(layer_id, &version, raw)
+            .expect("prepare archivo");
+        let state = LayerSyncState {
+            layer_id: layer_id.into(),
+            source: "fuente".into(),
+            availability: LayerAvailability::Available,
+            version_id: Some(version),
+            data_file: Some(file.clone()),
+            features: 1,
+            bytes: raw.len() as u64,
+            last_attempt_at: Some(now_iso()),
+            last_success_at: Some(now_iso()),
+            last_error: None,
+        };
+        db.save_layer_sync(&state).expect("guardar estado");
+        file
+    }
+
+    fn assert_layer_marked_for_resync(
+        store: &AnmStore,
+        db: &Db,
+        layer_id: &str,
+        expected_kind: RecoveryIssueKind,
+    ) {
+        let report = store.recover(db).expect("recover");
+        let issue = report
+            .issues
+            .iter()
+            .find(|issue| issue.layer_id == layer_id)
+            .unwrap_or_else(|| panic!("sin issue para {layer_id}: {:?}", report.issues));
+        assert_eq!(issue.kind, expected_kind, "issue={issue:?}");
+        assert!(issue.resync_marked, "issue={issue:?}");
+        let state = db
+            .layer_sync(layer_id)
+            .expect("estado")
+            .expect("fila layer_sync");
+        assert_eq!(state.availability, LayerAvailability::Unavailable);
+        assert!(state.version_id.is_some());
+        assert!(state.data_file.is_some());
+        assert!(state.last_success_at.is_some());
+        assert!(state.last_error.is_some());
+        assert!(db.layer_resync_reason(layer_id).expect("motivo").is_some());
+        assert!(store.load_geojson(db, layer_id).is_none());
+    }
+
+    #[test]
+    fn recover_accepts_valid_referenced_file() {
+        let dir = temp_dir("recover-valid");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let file = publish_test_layer(&store, &db, "departamento", &raw);
+        let report = store.recover(&db).expect("recover");
+        assert!(report.issues.is_empty(), "issues={:?}", report.issues);
+        assert_eq!(report.orphans_removed, 0);
+        assert_eq!(report.staging_removed, 0);
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        let state = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila");
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert_eq!(
+            db.layer_resync_reason("departamento").expect("motivo"),
+            None
+        );
+        assert_eq!(
+            store
+                .load_geojson(&db, "departamento")
+                .expect("cargar")
+                .features
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_detects_missing_file_and_preserves_rows() {
+        let dir = temp_dir("recover-missing");
+        let mut db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let record = FeatureRecord::new(
+            "departamento",
+            serde_json::json!({"nombre": "Antioquia"}),
+            serde_json::json!({"type": "Point", "coordinates": [-75.5, 6.2]}),
+            Bbox::new(-75.6, 6.1, -75.4, 6.3),
+        );
+        db.replace_layer("departamento", &[record])
+            .expect("features");
+        let raw = raw_collection("Antioquia");
+        let file = publish_test_layer(&store, &db, "departamento", &raw);
+        fs::remove_file(dir.join("data/anm/layers").join(&file)).expect("eliminar archivo");
+        assert_layer_marked_for_resync(&store, &db, "departamento", RecoveryIssueKind::MissingFile);
+        assert_eq!(db.layer_count("departamento").expect("conteo"), 1);
+        let state = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila");
+        assert_eq!(state.features, 1);
+        assert_eq!(state.bytes, raw.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_detects_corrupt_file_without_deleting_rows() {
+        let dir = temp_dir("recover-corrupt");
+        let mut db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let record = FeatureRecord::new(
+            "departamento",
+            serde_json::json!({"nombre": "Antioquia"}),
+            serde_json::json!({"type": "Point", "coordinates": [-75.5, 6.2]}),
+            Bbox::new(-75.6, 6.1, -75.4, 6.3),
+        );
+        db.replace_layer("departamento", &[record])
+            .expect("features");
+        let raw = raw_collection("Antioquia");
+        let file = publish_test_layer(&store, &db, "departamento", &raw);
+        let path = dir.join("data/anm/layers").join(&file);
+        fs::write(&path, b"{ esto no es geojson").expect("corromper");
+        assert_layer_marked_for_resync(&store, &db, "departamento", RecoveryIssueKind::CorruptFile);
+        assert_eq!(db.layer_count("departamento").expect("conteo"), 1);
+        assert!(path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_detects_hash_mismatch_and_does_not_load_wrong_content() {
+        let dir = temp_dir("recover-hash");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let file = publish_test_layer(&store, &db, "departamento", &raw);
+        let path = dir.join("data/anm/layers").join(&file);
+        fs::write(&path, raw_collection("Otro")).expect("contenido distinto");
+        assert_layer_marked_for_resync(
+            &store,
+            &db,
+            "departamento",
+            RecoveryIssueKind::HashMismatch,
+        );
+        assert!(store.load_geojson(&db, "departamento").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_detects_inconsistent_version_and_missing_version() {
+        let dir = temp_dir("recover-version");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let version = content_version(&raw);
+        let mismatched_file = format!("departamento.{version}.geojson");
+        fs::write(dir.join("data/anm/layers").join(&mismatched_file), &raw).expect("archivo");
+        let state = LayerSyncState {
+            layer_id: "departamento".into(),
+            source: "fuente".into(),
+            availability: LayerAvailability::Available,
+            version_id: Some("version-incorrecta".into()),
+            data_file: Some(mismatched_file.clone()),
+            features: 1,
+            bytes: raw.len() as u64,
+            last_attempt_at: Some(now_iso()),
+            last_success_at: Some(now_iso()),
+            last_error: None,
+        };
+        db.save_layer_sync(&state).expect("estado");
+        let report = store.recover(&db).expect("recover");
+        let issue = report
+            .issues
+            .iter()
+            .find(|issue| issue.layer_id == "departamento")
+            .expect("issue departamento");
+        assert_eq!(issue.kind, RecoveryIssueKind::VersionMismatch);
+        assert!(issue.resync_marked);
+        assert!(
+            dir.join("data/anm/layers").join(&mismatched_file).exists(),
+            "el archivo referenciado no debe borrarse como huérfano"
+        );
+
+        let missing_version = LayerSyncState {
+            layer_id: "municipio".into(),
+            source: "fuente".into(),
+            availability: LayerAvailability::Available,
+            version_id: None,
+            data_file: None,
+            features: 0,
+            bytes: 0,
+            last_attempt_at: Some(now_iso()),
+            last_success_at: Some(now_iso()),
+            last_error: None,
+        };
+        db.save_layer_sync(&missing_version)
+            .expect("estado municipio");
+        let report = store.recover(&db).expect("recover municipio");
+        let issue = report
+            .issues
+            .iter()
+            .find(|issue| issue.layer_id == "municipio")
+            .expect("issue municipio");
+        assert_eq!(issue.kind, RecoveryIssueKind::VersionMismatch);
+        assert!(issue.resync_marked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_removes_staging_partial_and_orphans_keeps_valid() {
+        let dir = temp_dir("recover-staging");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let valid_file = publish_test_layer(&store, &db, "departamento", &raw);
+        fs::write(
+            dir.join("data/anm/staging/departamento.parcial.geojson.tmp"),
+            b"parcial",
+        )
+        .expect("staging");
+        fs::write(
+            dir.join("data/anm/layers/huerfano.otra.geojson"),
+            raw_collection("Huerfano"),
+        )
+        .expect("huerfano");
+        let report = store.recover(&db).expect("recover");
+        assert!(report.issues.is_empty(), "issues={:?}", report.issues);
+        assert_eq!(report.staging_removed, 1);
+        assert_eq!(report.orphans_removed, 1);
+        assert!(dir.join("data/anm/layers").join(&valid_file).exists());
+        assert!(!dir.join("data/anm/layers/huerfano.otra.geojson").exists());
+        assert!(
+            !dir.join("data/anm/staging/departamento.parcial.geojson.tmp")
+                .exists()
+        );
+        assert!(store.load_geojson(&db, "departamento").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_cleans_interrupted_publication_and_keeps_previous_version() {
+        let dir = temp_dir("recover-interrupted");
+        let path = dir.join("sigm.sqlite");
+        let db = Db::open(&path).expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let old_raw = raw_collection("Antioquia");
+        let old_file = publish_test_layer(&store, &db, "departamento", &old_raw);
+        let old_version = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila")
+            .version_id
+            .expect("version");
+
+        let new_raw = raw_collection("Nueva version");
+        let new_version = content_version(&new_raw);
+        let new_file = store
+            .prepare_file("departamento", &new_version, &new_raw)
+            .expect("nuevo archivo");
+        assert!(dir.join("data/anm/layers").join(&new_file).exists());
+        fs::write(
+            dir.join("data/anm/staging/departamento.interrumpido.tmp"),
+            b"parcial",
+        )
+        .expect("staging parcial");
+
+        let report = store.recover(&db).expect("recover");
+        assert!(report.issues.is_empty(), "issues={:?}", report.issues);
+        assert_eq!(report.orphans_removed, 1);
+        assert_eq!(report.staging_removed, 1);
+        assert!(!dir.join("data/anm/layers").join(&new_file).exists());
+        assert!(dir.join("data/anm/layers").join(&old_file).exists());
+        let state = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila");
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert_eq!(state.version_id.as_deref(), Some(old_version.as_str()));
+        assert_eq!(state.data_file.as_deref(), Some(old_file.as_str()));
+        assert!(store.load_geojson(&db, "departamento").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_after_unexpected_close_keeps_valid_data() {
+        let dir = temp_dir("recover-crash");
+        let path = dir.join("sigm.sqlite");
+        let raw = raw_collection("Antioquia");
+        let file;
+        {
+            let db = Db::open(&path).expect("db");
+            let store = AnmStore::new(&dir);
+            store.ensure().expect("ensure");
+            file = publish_test_layer(&store, &db, "departamento", &raw);
+            fs::write(
+                dir.join("data/anm/staging/huella.tmp"),
+                b"escritura interrumpida",
+            )
+            .expect("staging");
+            fs::write(dir.join("data/anm/layers/sin_referencia.geojson"), b"{}").expect("huerfano");
+        }
+        let db = Db::open(&path).expect("reabrir db");
+        let store = AnmStore::new(&dir);
+        let report = store.recover(&db).expect("recover tras cierre");
+        assert!(report.issues.is_empty(), "issues={:?}", report.issues);
+        assert_eq!(report.staging_removed, 1);
+        assert_eq!(report.orphans_removed, 1);
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        assert!(db.integrity_check().is_ok());
+        let state = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila");
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert!(store.load_geojson(&db, "departamento").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_marks_only_affected_layers_and_resync_repairs_them() {
+        let dir = temp_dir("recover-resync");
+        let mut db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+
+        let good_raw = raw_collection("Antioquia");
+        let good_file = publish_test_layer(&store, &db, "departamento", &good_raw);
+
+        let corrupt_raw = raw_collection("Bogota");
+        let corrupt_file = publish_test_layer(&store, &db, "municipio", &corrupt_raw);
+        fs::write(
+            dir.join("data/anm/layers").join(&corrupt_file),
+            b"contenido corrupto",
+        )
+        .expect("corromper municipio");
+
+        let missing_raw = raw_collection("Titulo");
+        let missing_file = publish_test_layer(&store, &db, "titulo-vigente", &missing_raw);
+        fs::remove_file(dir.join("data/anm/layers").join(&missing_file)).expect("eliminar archivo");
+
+        let report = store.recover(&db).expect("recover");
+        assert_eq!(report.issues.len(), 2, "issues={:?}", report.issues);
+        assert!(report.issues.iter().all(|issue| issue.resync_marked));
+        assert!(report.issues.iter().any(|issue| {
+            issue.layer_id == "municipio" && issue.kind == RecoveryIssueKind::CorruptFile
+        }));
+        assert!(report.issues.iter().any(|issue| {
+            issue.layer_id == "titulo-vigente" && issue.kind == RecoveryIssueKind::MissingFile
+        }));
+
+        let dep = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila");
+        assert_eq!(dep.availability, LayerAvailability::Available);
+        assert_eq!(
+            db.layer_resync_reason("departamento").expect("motivo"),
+            None
+        );
+        assert!(dir.join("data/anm/layers").join(&good_file).exists());
+
+        let mut responses = BTreeMap::new();
+        responses.insert("municipio".to_string(), Ok(sample_collection("Bogota")));
+        responses.insert(
+            "titulo-vigente".to_string(),
+            Ok(sample_collection("Titulo")),
+        );
+        let source = FakeSource { responses };
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &source,
+            &["municipio".to_string(), "titulo-vigente".to_string()],
+            None,
+        );
+        assert_eq!(summary.updated, 2, "summary={summary:?}");
+        assert_eq!(summary.failed, 0);
+        for layer_id in ["municipio", "titulo-vigente"] {
+            let state = db.layer_sync(layer_id).expect("estado").expect("fila");
+            assert_eq!(state.availability, LayerAvailability::Available);
+            assert_eq!(state.last_error, None);
+            assert_eq!(db.layer_resync_reason(layer_id).expect("motivo"), None);
+            assert!(store.load_geojson(&db, layer_id).is_some());
+        }
+        let report = store.recover(&db).expect("recover final");
+        assert!(report.issues.is_empty(), "issues={:?}", report.issues);
+        let dep_file = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila")
+            .data_file
+            .expect("archivo");
+        assert_eq!(dep_file, good_file);
+        assert!(dir.join("data/anm/layers").join(&good_file).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

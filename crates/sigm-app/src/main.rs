@@ -18,7 +18,7 @@ mod theme;
 mod tools;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -88,8 +88,11 @@ fn main() -> eframe::Result {
 }
 
 fn run_self_check() -> i32 {
-    let data_dir = sigm_data::data_dir();
-    let db_path = sigm_data::default_db_path();
+    run_self_check_in(&sigm_data::data_dir())
+}
+
+fn run_self_check_in(data_dir: &Path) -> i32 {
+    let db_path = data_dir.join("sigm.sqlite");
     let mut lines = vec![
         format!("version={}", env!("CARGO_PKG_VERSION")),
         format!("data_dir={}", data_dir.display()),
@@ -105,15 +108,43 @@ fn run_self_check() -> i32 {
     ok &= legal_ok;
     match Db::open(&db_path) {
         Ok(db) => {
-            let schema = db.info().map(|info| info.schema_version).unwrap_or(0);
-            lines.push(format!("schema={schema}"));
-            ok &= schema == sigm_data::SCHEMA_VERSION;
-            let store = AnmStore::new(&data_dir);
+            match db.info() {
+                Ok(info) => {
+                    lines.push(format!("schema={}", info.schema_version));
+                    ok &= info.schema_version == sigm_data::SCHEMA_VERSION;
+                }
+                Err(error) => {
+                    ok = false;
+                    lines.push(format!("schema=error {error}"));
+                }
+            }
+            match db.integrity_check() {
+                Ok(()) => lines.push("integrity=ok".into()),
+                Err(error) => {
+                    ok = false;
+                    lines.push(format!("integrity=error {error}"));
+                }
+            }
+            let store = AnmStore::new(data_dir);
             match store.ensure().and_then(|_| store.recover(&db)) {
-                Ok(report) => lines.push(format!(
-                    "recovery=ok staging={} orphans={} migrated={}",
-                    report.staging_removed, report.orphans_removed, report.migrated_legacy
-                )),
+                Ok(report) => {
+                    lines.push(format!(
+                        "recovery=ok staging={} orphans={} migrated={} affected={}",
+                        report.staging_removed,
+                        report.orphans_removed,
+                        report.migrated_legacy,
+                        report.issues.len()
+                    ));
+                    for issue in &report.issues {
+                        lines.push(format!(
+                            "layer_recovery={} kind={} resync={} detail={}",
+                            issue.layer_id,
+                            issue.kind.as_str(),
+                            issue.resync_marked,
+                            issue.detail
+                        ));
+                    }
+                }
                 Err(error) => {
                     ok = false;
                     lines.push(format!("recovery=error {error}"));
@@ -132,7 +163,7 @@ fn run_self_check() -> i32 {
             lines.push(format!("anm_client=error {error}"));
         }
     }
-    match ArcgisClient::new(&data_dir) {
+    match ArcgisClient::new(data_dir) {
         Ok(_) => lines.push("arcgis_client=ok".into()),
         Err(error) => {
             ok = false;
@@ -141,8 +172,15 @@ fn run_self_check() -> i32 {
     }
     lines.insert(0, format!("status={}", if ok { "ok" } else { "error" }));
     let report_path = data_dir.join("self-check.txt");
-    let _ = std::fs::create_dir_all(&data_dir);
-    let _ = std::fs::write(&report_path, lines.join("\n") + "\n");
+    let written = std::fs::create_dir_all(data_dir).is_ok()
+        && std::fs::write(&report_path, lines.join("\n") + "\n").is_ok();
+    if !written {
+        eprintln!(
+            "self-check: no se pudo escribir el informe {}",
+            report_path.display()
+        );
+        return 1;
+    }
     if ok { 0 } else { 1 }
 }
 
@@ -3554,11 +3592,52 @@ fn generate_spike(count: usize) -> Vec<[Position; 4]> {
 mod tests {
     use super::*;
 
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sigm-app-test-{}-{n}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("directorio temporal");
+        dir
+    }
+
     #[test]
     fn feature_limit_scales_with_zoom() {
         assert_eq!(max_features_for_zoom(5.0), 1_200);
         assert_eq!(max_features_for_zoom(8.0), 3_000);
         assert_eq!(max_features_for_zoom(10.0), 6_000);
         assert_eq!(max_features_for_zoom(14.0), MAX_FEATURES);
+    }
+
+    #[test]
+    fn self_check_writes_report_and_fails_on_invalid_schema() {
+        let dir = temp_data_dir("self-check-ok");
+        let code = run_self_check_in(&dir);
+        let report = std::fs::read_to_string(dir.join("self-check.txt")).expect("informe");
+        assert_eq!(code, 0, "informe={report}");
+        assert!(report.starts_with("status=ok"));
+        assert!(report.contains("integrity=ok"));
+        assert!(report.contains(&format!("schema={}", sigm_data::SCHEMA_VERSION)));
+
+        let db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        db.execute_batch("PRAGMA user_version = 999;")
+            .expect("version futura");
+        drop(db);
+        let code = run_self_check_in(&dir);
+        let report = std::fs::read_to_string(dir.join("self-check.txt")).expect("informe");
+        assert_eq!(code, 1, "informe={report}");
+        assert!(report.starts_with("status=error"));
+        assert!(report.contains("db=error"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_check_fails_when_report_cannot_be_written() {
+        let dir = temp_data_dir("self-check-write");
+        std::fs::create_dir_all(dir.join("self-check.txt")).expect("directorio informe");
+        let code = run_self_check_in(&dir);
+        assert_eq!(code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
