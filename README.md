@@ -1,4 +1,4 @@
-# SIGM Desktop 0.5.0
+# SIGM Desktop 0.6.0
 
 Aplicación nativa de escritorio escrita en Rust para consultar y analizar información minera pública de la Agencia Nacional de Minería (ANM) de Colombia.
 
@@ -12,13 +12,14 @@ El objetivo es doble: practicar Rust y arquitectura de software construyendo una
 
 ## Estado
 
-**Versión 0.5.0 — experimental y en desarrollo activo.**
+**Versión 0.6.0 — experimental y en desarrollo activo.**
 
 - Workspace Rust con 5 crates, edition 2024.
-- Verificado en Windows x64: `cargo test --workspace --locked` (53 pruebas OK, 0 fallos, 2 ignoradas) y `cargo build --release --workspace --locked` correcto.
+- Verificado en Windows 11 x64: `cargo test --workspace --locked` (111 pruebas OK, 0 fallos, 5 ignoradas), `cargo clippy --workspace --all-targets -- -D warnings` sin warnings y `cargo build --release -p sigm-app --locked` correcto.
+- Instalador Windows x64: `dist\SIGM-Desktop-0.6.0-setup-x64.exe`, generado con [`scripts/build_installer.ps1`](scripts/build_installer.ps1) (requiere Inno Setup 6). Instalación silenciosa, `--self-check`, arranque de la GUI y desinstalación verificados en perfil limpio local con [`scripts/test_installer.ps1`](scripts/test_installer.ps1); la prueba en VM/Windows Sandbox limpia está pendiente y el gate G6 no se declara cerrado.
 - El binario de release abre y responde en Windows.
 
-Detalle de funcionalidades, verificación y límites en [`STATUS.md`](STATUS.md).
+Detalle de funcionalidades, verificación y límites en [`STATUS.md`](STATUS.md). Evidencia consolidada en [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md) e informe del instalador en [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md).
 
 ## Guía de uso
 
@@ -39,6 +40,15 @@ Los datos de ejemplo de [`examples/demo/demo_data.json`](examples/demo/demo_data
 - **Proyectos y persistencia**: proyectos/escenas, preferencias, estilos y visibilidad de capas en SQLite; historial de releases de Esri Wayback.
 - **Exportación e impresión**: exportar mapa a PNG/JPEG con título y banda de pie; generar hoja PDF con tamaño de página, orientación, escala y leyenda.
 - **Productividad**: paleta de comandos, atajos de teclado, búsqueda de registros y navegación "ir a coordenada".
+
+## Capturas
+
+![Mapa principal](docs/assets/01-mapa-principal.png)
+![Medición de área](docs/assets/02-medicion-area.png)
+![Ficha con contraste de área](docs/assets/03-ficha-area.png)
+![Demostración animada](docs/assets/demo-sigm.gif)
+
+Capturas de la aplicación real con datos sintéticos de ejemplo; detalles y procedimiento en [`docs/CAPTURAS.md`](docs/CAPTURAS.md).
 
 ## Stack
 
@@ -99,6 +109,10 @@ Ninguna variable es obligatoria. Ver [`.env.example`](.env.example):
 ## Documentación
 
 - [`STATUS.md`](STATUS.md): estado funcional, verificación reciente y límites conocidos.
+- [`docs/GUIA-DE-USO.md`](docs/GUIA-DE-USO.md): guía de uso de la aplicación.
+- [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md): verificación técnica consolidada de la versión 0.6.0.
+- [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md): verificación del instalador Windows x64.
+- [`docs/CAPTURAS.md`](docs/CAPTURAS.md): capturas PNG y GIF de la aplicación real.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): cómo reportar problemas o proponer cambios.
 - [`CLAUDE.md`](CLAUDE.md): guía técnica para agentes de código que colaboren en el repositorio.
 
