@@ -50,10 +50,10 @@ pub fn parse(record: &FeatureRecord, color: egui::Color32) -> Option<LoadedFeatu
                 }
             }
         }
-        "Polygon" => parse_polygon(coords, &mut rings, &mut polygons),
+        "Polygon" => parse_polygon(coords, &mut rings, &mut polygons)?,
         "MultiPolygon" => {
             for polygon in coords.as_array()? {
-                parse_polygon(polygon, &mut rings, &mut polygons);
+                parse_polygon(polygon, &mut rings, &mut polygons)?;
             }
         }
         _ => return None,
@@ -81,8 +81,21 @@ fn point(value: &Value) -> Option<[f64; 2]> {
     (lng.is_finite() && lat.is_finite()).then_some([lng, lat])
 }
 
-fn same_point(a: [f64; 2], b: [f64; 2]) -> bool {
-    (a[0] - b[0]).abs() < POINT_EPS_DEG && (a[1] - b[1]).abs() < POINT_EPS_DEG
+/// Posición de anillo estricta: array con al menos dos números finitos y
+/// coordenadas dentro de rango geográfico (lng en [-180, 180], lat en [-90, 90]).
+fn ring_point(value: &Value) -> Option<[f64; 2]> {
+    let coords = value.as_array()?;
+    let lng = coords.first()?.as_f64()?;
+    let lat = coords.get(1)?.as_f64()?;
+    if !lng.is_finite() || !lat.is_finite() {
+        return None;
+    }
+    ((-180.0..=180.0).contains(&lng) && (-90.0..=90.0).contains(&lat)).then_some([lng, lat])
+}
+
+fn normalized_key(value: f64) -> u64 {
+    let value = if value == 0.0 { 0.0 } else { value };
+    value.to_bits()
 }
 
 fn signed_area(points: &[[f64; 2]]) -> f64 {
@@ -145,21 +158,18 @@ fn triangulate_rings(rings: &[Ring]) -> Vec<usize> {
     triangulate(&flat, &holes, flat.len() / 2)
 }
 
-fn parse_polygon(value: &Value, rings: &mut Vec<Ring>, polygons: &mut Vec<PolygonComponent>) {
-    let Some(parts) = value.as_array() else {
-        return;
-    };
-    let Some(outer_value) = parts.first() else {
-        return;
-    };
-    let Some(outer) = ring(outer_value) else {
-        return;
-    };
-    let mut component = vec![outer];
+fn parse_polygon(
+    value: &Value,
+    rings: &mut Vec<Ring>,
+    polygons: &mut Vec<PolygonComponent>,
+) -> Option<()> {
+    let parts = value.as_array()?;
+    let outer_value = parts.first()?;
+    let outer = ring(outer_value)?;
+    let mut component = Vec::with_capacity(parts.len());
+    component.push(outer);
     for part in parts.iter().skip(1) {
-        if let Some(hole) = ring(part) {
-            component.push(hole);
-        }
+        component.push(ring(part)?);
     }
     let indices = if component.len() == 1 {
         component[0].indices.clone()
@@ -176,23 +186,42 @@ fn parse_polygon(value: &Value, rings: &mut Vec<Ring>, polygons: &mut Vec<Polygo
         holes,
         indices,
     });
+    Some(())
 }
 
 fn ring(value: &Value) -> Option<Ring> {
     let coords = value.as_array()?;
-    let mut points: Vec<[f64; 2]> = Vec::with_capacity(coords.len());
+    if coords.len() < 4 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(coords.len());
     for item in coords {
-        let Some(pt) = point(item) else {
-            continue;
-        };
-        if points.last().is_none_or(|last| !same_point(*last, pt)) {
-            points.push(pt);
+        raw.push(ring_point(item)?);
+    }
+    // Mismo criterio que `anm_sync::validate_ring`: cierre exacto (primera ==
+    // última), al menos 3 vértices distintos y sin posiciones repetidas
+    // (comparación exacta normalizando -0.0). No se auto-cierra ni se deduplica.
+    let (&first, rest) = raw.split_first()?;
+    let (&last, vertices) = rest.split_last()?;
+    if first != last {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut repeated = false;
+    seen.insert((normalized_key(first[0]), normalized_key(first[1])));
+    for &[x, y] in vertices {
+        if !seen.insert((normalized_key(x), normalized_key(y))) {
+            repeated = true;
         }
     }
-    while points.len() >= 2 && same_point(points[0], *points.last()?) {
-        points.pop();
+    if seen.len() < 3 || repeated {
+        return None;
     }
-    if points.len() < 3 || !ring_has_area(&points) {
+    // El cierre duplicado solo se retira tras validar el anillo; earcut y el
+    // dibujo trabajan con el contorno sin repetir el primer punto.
+    raw.pop()?;
+    let points = raw;
+    if !ring_has_area(&points) {
         return None;
     }
 
@@ -1141,11 +1170,10 @@ mod tests {
             vec![[-74.16, 4.54], [-74.15, 4.54]],
             vec![[-74.17, 4.53], [-74.17, 4.53], [-74.17, 4.53]],
         ]);
-        let loaded = parse(&record(invalid_hole), egui::Color32::RED).expect("outer válido");
-        assert_eq!(loaded.rings.len(), 1);
-        assert_eq!(loaded.polygons.len(), 1);
-        assert!(loaded.polygons[0].holes.is_empty());
-        assert!(contains(&loaded, -74.16, 4.54));
+        assert!(
+            parse(&record(invalid_hole.clone()), egui::Color32::RED).is_none(),
+            "polígono con agujero inválido aceptado: {invalid_hole}"
+        );
 
         let mixed_multi = serde_json::json!({
             "type": "MultiPolygon",
@@ -1156,15 +1184,184 @@ mod tests {
                 null
             ]
         });
-        let loaded = parse(&record(mixed_multi), egui::Color32::RED).expect("componente válido");
-        assert_eq!(loaded.polygons.len(), 2);
-        assert_eq!(loaded.rings.len(), 2);
-        assert_area(
-            component_area(&loaded, &loaded.polygons[0]),
-            signed_area(&outer_square()).abs(),
+        assert!(
+            parse(&record(mixed_multi.clone()), egui::Color32::RED).is_none(),
+            "multipolígono con componente inválido aceptado: {mixed_multi}"
         );
-        assert!(contains(&loaded, -74.15, 4.55));
-        assert!(contains(&loaded, -74.07, 4.505));
-        assert!(!contains(&loaded, -74.09, 4.55));
+    }
+
+    #[test]
+    fn parses_valid_closed_polygon_and_strips_closure() {
+        let loaded = parse(
+            &record(polygon_json(&[outer_square(), hole_one()])),
+            egui::Color32::RED,
+        )
+        .expect("polígono válido con cierre");
+        assert_eq!(loaded.rings.len(), 2);
+        assert_eq!(loaded.rings[0].points.len(), 4);
+        assert_eq!(loaded.rings[1].points.len(), 4);
+        assert_ne!(loaded.rings[0].points[0], loaded.rings[0].points[3]);
+        assert_eq!(loaded.rings[0].indices.len(), 6);
+        assert!(contains(&loaded, -74.19, 4.51));
+        assert!(!contains(&loaded, -74.16, 4.54));
+    }
+
+    #[test]
+    fn rejects_malformed_rings_strictly() {
+        let open_square = vec![
+            [-74.20, 4.50],
+            [-74.10, 4.50],
+            [-74.10, 4.60],
+            [-74.20, 4.60],
+        ];
+        let mut repeated_consecutive = outer_square();
+        repeated_consecutive.insert(2, [-74.10, 4.50]);
+        let mut repeated_inner = outer_square();
+        repeated_inner.insert(2, [-74.20, 4.50]);
+        let two_distinct = vec![
+            [-74.20, 4.50],
+            [-74.10, 4.50],
+            [-74.20, 4.50],
+            [-74.20, 4.50],
+        ];
+        let three_positions = vec![[-74.20, 4.50], [-74.10, 4.50], [-74.20, 4.50]];
+        let collinear_closed = vec![
+            [-74.20, 4.50],
+            [-74.15, 4.50],
+            [-74.10, 4.50],
+            [-74.20, 4.50],
+        ];
+        let malformed = [
+            ("sin cierre", polygon_json(&[open_square])),
+            ("menos de 4 posiciones", polygon_json(&[three_positions])),
+            (
+                "repetidas consecutivas",
+                polygon_json(&[repeated_consecutive]),
+            ),
+            ("repetidas interiores", polygon_json(&[repeated_inner])),
+            ("menos de 3 distintos", polygon_json(&[two_distinct])),
+            ("colineal sin área", polygon_json(&[collinear_closed])),
+        ];
+        for (name, geom) in malformed {
+            assert!(
+                parse(&record(geom.clone()), egui::Color32::RED).is_none(),
+                "anillo {name} aceptado: {geom}"
+            );
+        }
+
+        let bad_positions = [
+            serde_json::json!([
+                ["no-es-posicion", 4.5],
+                [-74.10, 4.50],
+                [-74.10, 4.60],
+                [-74.20, 4.50]
+            ]),
+            serde_json::json!([[-74.20], [-74.10, 4.50], [-74.10, 4.60], [-74.20, 4.50]]),
+            serde_json::json!([
+                [-74.20, 4.50],
+                [-74.10, 4.50],
+                [-180.01, 4.60],
+                [-74.20, 4.50]
+            ]),
+            serde_json::json!([
+                [-74.20, 4.50],
+                [-74.10, 4.50],
+                [-74.10, 90.01],
+                [-74.20, 4.50]
+            ]),
+            serde_json::json!([[-74.20, 4.50], [-74.10, 4.50], ["x", 4.60], [-74.20, 4.50]]),
+            serde_json::json!([null, [-74.10, 4.50], [-74.10, 4.60], [-74.20, 4.50]]),
+        ];
+        for ring_coords in bad_positions {
+            let geom = serde_json::json!({"type": "Polygon", "coordinates": [ring_coords]});
+            assert!(
+                parse(&record(geom.clone()), egui::Color32::RED).is_none(),
+                "posición inválida aceptada: {geom}"
+            );
+        }
+
+        let geom = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.20, 4.50, 2600.0], [-74.10, 4.50], [-74.10, 4.60], [-74.20, 4.50]
+            ]]
+        });
+        let loaded = parse(&record(geom), egui::Color32::RED).expect("posición con altitud");
+        assert_eq!(loaded.rings[0].points.len(), 3);
+    }
+
+    #[test]
+    fn rejects_polygon_with_invalid_hole() {
+        let invalid_holes = [
+            vec![[-74.16, 4.54], [-74.15, 4.54]],
+            vec![[-74.17, 4.53], [-74.17, 4.53], [-74.17, 4.53]],
+            vec![
+                [-74.18, 4.52],
+                [-74.14, 4.52],
+                [-74.14, 4.56],
+                [-74.18, 4.56],
+            ],
+            vec![
+                [-74.18, 4.52],
+                [-74.14, 4.52],
+                [-74.14, 4.56],
+                [-74.14, 4.56],
+                [-74.18, 4.52],
+            ],
+        ];
+        for hole in invalid_holes {
+            let geom = polygon_json(&[outer_square(), hole.clone()]);
+            assert!(
+                parse(&record(geom.clone()), egui::Color32::RED).is_none(),
+                "agujero inválido aceptado: {geom}"
+            );
+            let geom = polygon_json(&[outer_big(), hole_one(), hole]);
+            assert!(
+                parse(&record(geom.clone()), egui::Color32::RED).is_none(),
+                "agujero inválido aceptado tras agujero válido: {geom}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_multipolygon_with_invalid_component() {
+        let invalid_components = [
+            serde_json::json!(null),
+            serde_json::json!(3),
+            serde_json::json!([]),
+            serde_json::json!([null]),
+            serde_json::json!([[
+                [-74.20, 4.50],
+                [-74.10, 4.50],
+                [-74.10, 4.60],
+                [-74.20, 4.60]
+            ]]),
+            serde_json::json!([
+                [
+                    [-74.20, 4.50],
+                    [-74.10, 4.50],
+                    [-74.10, 4.60],
+                    [-74.20, 4.50]
+                ],
+                [[-74.18, 4.52], [-74.14, 4.52]]
+            ]),
+        ];
+        for bad in invalid_components {
+            let geom = serde_json::json!({
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[-74.20, 4.50], [-74.10, 4.50], [-74.10, 4.60], [-74.20, 4.50]]],
+                    bad
+                ]
+            });
+            assert!(
+                parse(&record(geom.clone()), egui::Color32::RED).is_none(),
+                "componente inválido aceptado: {geom}"
+            );
+        }
+        let valid_multi = multipolygon_json(&[vec![outer_square()]]);
+        let loaded = parse(&record(valid_multi), egui::Color32::RED).expect("multi válido");
+        assert_eq!(loaded.polygons.len(), 1);
+        assert_eq!(loaded.rings.len(), 1);
     }
 }
