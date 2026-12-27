@@ -96,6 +96,7 @@ jobs:
             exit 1
           }
           Write-Host "Fallo GUI simulado bloqueado correctamente (exit $code)"
+          exit 0
       - name: Publicar diagnostico del instalador en fallo
         if: failure()
         uses: actions/upload-artifact@v4
