@@ -7,6 +7,22 @@ use sigm_core::geodesy::Bbox;
 pub const SCHEMA_VERSION: u32 = 2;
 pub const APP_DIR_NAME: &str = "co.sigm.desktop";
 
+struct Migration {
+    version: u32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: SCHEMA_SQL,
+    },
+    Migration {
+        version: 2,
+        sql: "ALTER TABLE layer_sync ADD COLUMN resync_reason TEXT;",
+    },
+];
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("sqlite: {0}")]
@@ -15,6 +31,16 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("esquema incompatible: versión {found}, máxima soportada {supported}")]
+    IncompatibleSchema { found: i64, supported: u32 },
+    #[error("migración {version} falló: {source}")]
+    Migration {
+        version: u32,
+        #[source]
+        source: rusqlite::Error,
+    },
+    #[error("integridad de base de datos: {0}")]
+    Integrity(String),
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -122,21 +148,52 @@ pub struct Db {
 impl Db {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(&path)?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let mut conn = Connection::open(&path)?;
+        configure_connection(&conn)?;
+        apply_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION)?;
         Ok(Self { conn, path })
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        let mut conn = Connection::open_in_memory()?;
+        configure_connection(&conn)?;
+        apply_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION)?;
         Ok(Self {
             conn,
             path: PathBuf::from(":memory:"),
         })
+    }
+
+    pub fn schema_version(&self) -> Result<u32> {
+        let raw = read_user_version(&self.conn)?;
+        if raw < 0 || raw > i64::from(SCHEMA_VERSION) {
+            return Err(DbError::IncompatibleSchema {
+                found: raw,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok(raw as u32)
+    }
+
+    pub fn integrity_check(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        if results.len() == 1 && results[0].eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else if results.is_empty() {
+            Err(DbError::Integrity("sin resultado".into()))
+        } else {
+            Err(DbError::Integrity(results.join("; ")))
+        }
     }
 
     pub fn info(&self) -> Result<DbInfo> {
@@ -144,10 +201,11 @@ impl Db {
             .conn
             .query_row("SELECT COUNT(*) FROM features", [], |r| r.get(0))?;
         let size_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let schema_version = self.schema_version()?;
         Ok(DbInfo {
             path: self.path.display().to_string(),
             size_bytes,
-            schema_version: SCHEMA_VERSION,
+            schema_version,
             feature_count: feature_count.max(0) as u64,
         })
     }
@@ -259,10 +317,42 @@ impl Db {
                  source = excluded.source, \
                  last_attempt_at = excluded.last_attempt_at, \
                  last_error = excluded.last_error, \
-                 availability = CASE WHEN layer_sync.last_success_at IS NOT NULL THEN 'available' ELSE 'unavailable' END",
+                 availability = CASE WHEN layer_sync.resync_reason IS NULL AND layer_sync.last_success_at IS NOT NULL THEN 'available' ELSE 'unavailable' END",
             params![layer_id, source, attempted_at, error],
         )?;
         Ok(())
+    }
+
+    pub fn mark_layer_resync(&self, layer_id: &str, reason: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE layer_sync SET availability = 'unavailable', last_error = ?2, resync_reason = ?2 \
+             WHERE layer_id = ?1",
+            params![layer_id, reason],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_layer_resync(&self, layer_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE layer_sync SET \
+                 last_error = CASE WHEN last_error = resync_reason THEN NULL ELSE last_error END, \
+                 availability = CASE WHEN last_success_at IS NOT NULL THEN 'available' ELSE availability END, \
+                 resync_reason = NULL \
+             WHERE layer_id = ?1 AND resync_reason IS NOT NULL",
+            [layer_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn layer_resync_reason(&self, layer_id: &str) -> Result<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT resync_reason FROM layer_sync WHERE layer_id = ?1")?;
+        let mut rows = stmt.query([layer_id])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get::<_, Option<String>>(0)?),
+            None => Ok(None),
+        }
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FeatureRecord>> {
@@ -432,6 +522,58 @@ impl Db {
     }
 }
 
+fn configure_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(version)
+}
+
+fn apply_migrations(conn: &mut Connection, migrations: &[Migration], target: u32) -> Result<()> {
+    let raw_current = read_user_version(conn)?;
+    if raw_current < 0 || raw_current > i64::from(target) {
+        return Err(DbError::IncompatibleSchema {
+            found: raw_current,
+            supported: target,
+        });
+    }
+    let mut applied = raw_current as u32;
+    for migration in migrations {
+        if migration.version <= applied {
+            continue;
+        }
+        if migration.version != applied + 1 {
+            return Err(DbError::IncompatibleSchema {
+                found: i64::from(applied),
+                supported: target,
+            });
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(migration.sql)
+            .map_err(|source| DbError::Migration {
+                version: migration.version,
+                source,
+            })?;
+        tx.pragma_update(None, "user_version", i64::from(migration.version))
+            .map_err(|source| DbError::Migration {
+                version: migration.version,
+                source,
+            })?;
+        tx.commit()?;
+        applied = migration.version;
+    }
+    if applied != target {
+        return Err(DbError::IncompatibleSchema {
+            found: i64::from(applied),
+            supported: target,
+        });
+    }
+    Ok(())
+}
+
 fn write_features(
     tx: &rusqlite::Transaction<'_>,
     layer_id: &str,
@@ -510,7 +652,8 @@ fn upsert_layer_sync(
              bytes = excluded.bytes, \
              last_attempt_at = excluded.last_attempt_at, \
              last_success_at = excluded.last_success_at, \
-             last_error = excluded.last_error",
+             last_error = excluded.last_error, \
+             resync_reason = NULL",
         params![
             layer_id,
             source,
@@ -606,9 +749,6 @@ fn fts_query(query: &str) -> Option<String> {
 }
 
 pub const SCHEMA_SQL: &str = r#"
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -847,6 +987,293 @@ mod tests {
         assert_eq!(db.load_project("p1")?, Some("{\"zoom\":6}".to_string()));
         assert!(db.delete_project("p1")?);
         assert!(!db.delete_project("p1")?);
+        Ok(())
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sigm-data-test-{}-{n}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("directorio temporal");
+        dir
+    }
+
+    fn create_legacy_db(path: &Path, user_version: i64) -> Result<()> {
+        let conn = Connection::open(path)?;
+        configure_connection(&conn)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.pragma_update(None, "user_version", user_version)?;
+        conn.execute(
+            "INSERT INTO prefs (key, value) VALUES ('basemap', 'osm')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO layer_sync (layer_id, source, availability, version_id, data_file, features, bytes, \
+             last_attempt_at, last_success_at, last_error) \
+             VALUES ('titulos', 'fuente', 'available', 'v1', 'titulos.v1.geojson', 1, 128, \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn new_database_reports_real_current_schema_version() -> Result<()> {
+        let dir = temp_dir("new");
+        let path = dir.join("sigm.sqlite");
+        {
+            let db = Db::open(&path)?;
+            assert_eq!(db.schema_version()?, SCHEMA_VERSION);
+            let info = db.info()?;
+            assert_eq!(info.schema_version, SCHEMA_VERSION);
+            assert_eq!(info.feature_count, 0);
+            assert!(db.integrity_check().is_ok());
+        }
+        let conn = Connection::open(&path)?;
+        let raw: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(raw, i64::from(SCHEMA_VERSION));
+
+        let in_memory = Db::open_in_memory()?;
+        assert_eq!(in_memory.info()?.schema_version, SCHEMA_VERSION);
+        assert!(in_memory.integrity_check().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_current_database_preserves_data() -> Result<()> {
+        let dir = temp_dir("current");
+        let path = dir.join("sigm.sqlite");
+        {
+            let mut db = Db::open(&path)?;
+            db.replace_layer(
+                "titulos",
+                &[feature("titulos", "Mina El Roble", -74.1, 4.6)],
+            )?;
+            db.set_pref("basemap", "satellite")?;
+            assert_eq!(db.info()?.schema_version, SCHEMA_VERSION);
+        }
+        let db = Db::open(&path)?;
+        assert_eq!(db.info()?.schema_version, SCHEMA_VERSION);
+        assert_eq!(db.feature_count()?, 1);
+        assert_eq!(db.search("roble", 10)?.len(), 1);
+        assert_eq!(db.get_pref("basemap")?, Some("satellite".to_string()));
+        assert!(db.integrity_check().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_unversioned_database_preserving_data() -> Result<()> {
+        let dir = temp_dir("legacy-zero");
+        let path = dir.join("sigm.sqlite");
+        create_legacy_db(&path, 0)?;
+        let db = Db::open(&path)?;
+        assert_eq!(db.schema_version()?, SCHEMA_VERSION);
+        assert_eq!(db.info()?.schema_version, SCHEMA_VERSION);
+        assert_eq!(db.get_pref("basemap")?, Some("osm".to_string()));
+        let state = db.layer_sync("titulos")?.expect("estado legado");
+        assert_eq!(state.version_id.as_deref(), Some("v1"));
+        assert_eq!(state.data_file.as_deref(), Some("titulos.v1.geojson"));
+        assert_eq!(state.features, 1);
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert_eq!(db.layer_resync_reason("titulos")?, None);
+        assert!(db.mark_layer_resync("titulos", "archivo faltante")?);
+        let marked = db.layer_sync("titulos")?.expect("estado marcado");
+        assert_eq!(marked.availability, LayerAvailability::Unavailable);
+        assert_eq!(marked.last_error.as_deref(), Some("archivo faltante"));
+        assert_eq!(marked.version_id.as_deref(), Some("v1"));
+        assert_eq!(marked.data_file.as_deref(), Some("titulos.v1.geojson"));
+        assert_eq!(
+            db.layer_resync_reason("titulos")?.as_deref(),
+            Some("archivo faltante")
+        );
+        db.record_layer_failure("titulos", "fuente", "2026-01-02T00:00:00Z", "HTTP 500")?;
+        assert_eq!(
+            db.layer_sync("titulos")?.expect("tras fallo").availability,
+            LayerAvailability::Unavailable
+        );
+        assert!(db.clear_layer_resync("titulos")?);
+        let restored = db.layer_sync("titulos")?.expect("restaurado");
+        assert_eq!(restored.availability, LayerAvailability::Available);
+        assert_eq!(restored.last_error.as_deref(), Some("HTTP 500"));
+        assert_eq!(db.layer_resync_reason("titulos")?, None);
+        assert!(db.mark_layer_resync("titulos", "otra vez")?);
+        assert!(db.clear_layer_resync("titulos")?);
+        let clean = db.layer_sync("titulos")?.expect("limpio");
+        assert_eq!(clean.availability, LayerAvailability::Available);
+        assert_eq!(clean.last_error, None);
+        assert!(db.integrity_check().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_simulated_previous_version_preserving_data() -> Result<()> {
+        let dir = temp_dir("previous");
+        let path = dir.join("sigm.sqlite");
+        create_legacy_db(&path, 1)?;
+        {
+            let conn = Connection::open(&path)?;
+            let has_column: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('layer_sync') WHERE name = 'resync_reason'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(has_column, 0);
+        }
+        let db = Db::open(&path)?;
+        assert_eq!(db.info()?.schema_version, SCHEMA_VERSION);
+        assert_eq!(db.get_pref("basemap")?, Some("osm".to_string()));
+        let state = db.layer_sync("titulos")?.expect("estado preservado");
+        assert_eq!(state.version_id.as_deref(), Some("v1"));
+        assert_eq!(db.layer_resync_reason("titulos")?, None);
+        assert!(db.mark_layer_resync("titulos", "hash incorrecto")?);
+        assert!(db.integrity_check().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_and_future_schema_versions_without_touching_data() -> Result<()> {
+        let dir = temp_dir("future");
+        let path = dir.join("sigm.sqlite");
+        let future = i64::from(SCHEMA_VERSION) + 7;
+        create_legacy_db(&path, future)?;
+        let error = Db::open(&path).err().expect("versión futura rechazada");
+        assert!(matches!(
+            error,
+            DbError::IncompatibleSchema { found, supported }
+                if found == future && supported == SCHEMA_VERSION
+        ));
+        {
+            let conn = Connection::open(&path)?;
+            assert_eq!(read_user_version(&conn)?, future);
+            let pref: String =
+                conn.query_row("SELECT value FROM prefs WHERE key = 'basemap'", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(pref, "osm");
+        }
+
+        let negative_path = dir.join("negative.sqlite");
+        create_legacy_db(&negative_path, -1)?;
+        let error = Db::open(&negative_path)
+            .err()
+            .expect("versión negativa rechazada");
+        assert!(matches!(
+            error,
+            DbError::IncompatibleSchema { found: -1, supported } if supported == SCHEMA_VERSION
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_schema_version_and_data() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        configure_connection(&conn)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT INTO prefs (key, value) VALUES ('clave', 'valor')",
+            [],
+        )?;
+        conn.pragma_update(None, "user_version", 1i64)?;
+        let migrations = [
+            Migration {
+                version: 1,
+                sql: SCHEMA_SQL,
+            },
+            Migration {
+                version: 2,
+                sql: "ALTER TABLE layer_sync ADD COLUMN resync_reason TEXT; \
+                      CREATE TABLE extra (id INTEGER); \
+                      INSERT INTO tabla_inexistente (id) VALUES (1);",
+            },
+        ];
+        let error = apply_migrations(&mut conn, &migrations, 2).expect_err("migración fallida");
+        assert!(matches!(error, DbError::Migration { version: 2, .. }));
+        assert_eq!(read_user_version(&conn)?, 1);
+        let value: String =
+            conn.query_row("SELECT value FROM prefs WHERE key = 'clave'", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(value, "valor");
+        let has_column: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('layer_sync') WHERE name = 'resync_reason'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(has_column, 0);
+        let has_extra: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'extra'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(has_extra, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_real_migration_keeps_previous_version_and_rows() -> Result<()> {
+        let dir = temp_dir("migration-fail");
+        let path = dir.join("sigm.sqlite");
+        create_legacy_db(&path, 1)?;
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch("ALTER TABLE layer_sync ADD COLUMN resync_reason TEXT;")?;
+        }
+        let error = Db::open(&path).err().expect("columna duplicada");
+        assert!(matches!(error, DbError::Migration { version: 2, .. }));
+        let conn = Connection::open(&path)?;
+        assert_eq!(read_user_version(&conn)?, 1);
+        let pref: String =
+            conn.query_row("SELECT value FROM prefs WHERE key = 'basemap'", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(pref, "osm");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn integrity_check_detects_damaged_database() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = temp_dir("damaged");
+        let path = dir.join("sigm.sqlite");
+        {
+            let mut db = Db::open(&path)?;
+            let features: Vec<FeatureRecord> = (0..200)
+                .map(|i| {
+                    FeatureRecord::new(
+                        "titulos",
+                        json!({ "nombre": format!("Registro {i}"), "detalle": "x".repeat(400) }),
+                        json!({ "type": "Point", "coordinates": [-74.0, 4.0] }),
+                        Bbox::new(-74.1, 3.9, -73.9, 4.1),
+                    )
+                })
+                .collect();
+            db.replace_layer("titulos", &features)?;
+            assert!(db.integrity_check().is_ok());
+        }
+        let len = std::fs::metadata(&path)?.len();
+        assert!(len > 8192, "tamaño inesperado: {len}");
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(len - 2048))?;
+        file.write_all(&[0xFF; 2048])?;
+        file.sync_all()?;
+        drop(file);
+
+        let conn = Connection::open(&path)?;
+        let damaged = Db {
+            conn,
+            path: path.clone(),
+        };
+        assert!(damaged.integrity_check().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
