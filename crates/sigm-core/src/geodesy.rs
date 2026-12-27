@@ -11,7 +11,16 @@ pub const GRS80_F: f64 = 1.0 / 298.257_222_101;
 /// Radio de la esfera authálica equivalente al elipsoide GRS80.
 pub const AUTHALIC_RADIUS_M: f64 = 6_371_007.180_883_517;
 /// Error relativo máximo aceptado frente a área geodésica elipsoidal (0.01 %).
+/// Solo se garantiza dentro del dominio validado de áreas.
 pub const AREA_REL_TOLERANCE: f64 = 1e-4;
+/// Extensión máxima (grados) del dominio validado para mediciones de área.
+///
+/// La extensión de un polígono es `max(lat_max - lat_min, lng_max - lng_min)`
+/// sobre la envolvente lat/lng, sin envolver el antimeridiano. Dentro de este
+/// dominio el área tiene una tolerancia relativa de `AREA_REL_TOLERANCE`
+/// frente al área geodésica del elipsoide GRS80; fuera de él el valor es una
+/// estimación sin garantía.
+pub const AREA_VALIDATED_MAX_EXTENT_DEG: f64 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LatLng {
@@ -184,22 +193,231 @@ pub fn authalic_latitude(lat_rad: f64) -> f64 {
     ratio.asin()
 }
 
-/// Área de un polígono sobre la esfera authálica GRS80 (m²).
-pub fn polygon_area_m2(points: &[LatLng]) -> f64 {
-    if points.len() < 3 {
-        return 0.0;
+/// Error que impide obtener un área válida de un polígono.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaGeometryError {
+    /// El polígono tiene menos de tres vértices (sin cierre implícito).
+    TooFewVertices,
+    /// Alguna coordenada no es un número finito.
+    NonFinite,
+    /// Alguna latitud está fuera de \[-90, 90\] grados.
+    LatitudeOutOfRange,
+    /// Alguna longitud está fuera de \[-180, 180\] grados.
+    LongitudeOutOfRange,
+    /// El polígono tiene área nula (vértices coincidentes o alineados).
+    Degenerate,
+}
+
+impl std::fmt::Display for AreaGeometryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AreaGeometryError::TooFewVertices => write!(f, "se requieren al menos 3 vértices"),
+            AreaGeometryError::NonFinite => write!(f, "la coordenada no es un número finito"),
+            AreaGeometryError::LatitudeOutOfRange => write!(f, "latitud fuera de [-90, 90]"),
+            AreaGeometryError::LongitudeOutOfRange => write!(f, "longitud fuera de [-180, 180]"),
+            AreaGeometryError::Degenerate => write!(f, "el polígono tiene área nula"),
+        }
     }
-    let projected: Vec<(f64, f64)> = points
+}
+
+impl std::error::Error for AreaGeometryError {}
+
+/// Área calculada junto con la extensión que determina su dominio de precisión.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AreaMeasurement {
+    /// Área aproximada sobre la esfera authálica GRS80 (m²).
+    pub area_m2: f64,
+    /// Extensión de la envolvente en latitud (grados).
+    pub lat_extent_deg: f64,
+    /// Extensión de la envolvente en longitud (grados).
+    pub lng_extent_deg: f64,
+    /// Máximo de las dos extensiones anteriores (grados).
+    pub max_extent_deg: f64,
+}
+
+/// Resultado tipado de una medición de área.
+///
+/// Distingue tres estados: geometría válida dentro del dominio de precisión
+/// garantizada (extensión ≤ 1°), geometría válida fuera de ese dominio (el área
+/// sigue siendo utilizable como estimación, sin garantía) y geometría inválida.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AreaEvaluation {
+    /// Polígono válido con extensión ≤ `AREA_VALIDATED_MAX_EXTENT_DEG`.
+    WithinDomain(AreaMeasurement),
+    /// Polígono válido con extensión > `AREA_VALIDATED_MAX_EXTENT_DEG`.
+    OutOfDomain(AreaMeasurement),
+    /// Polígono inválido; no existe área medible.
+    Invalid(AreaGeometryError),
+}
+
+impl AreaEvaluation {
+    /// Área en m² si la geometría es válida, dentro o fuera del dominio.
+    pub fn area_m2(self) -> Option<f64> {
+        match self {
+            AreaEvaluation::WithinDomain(measurement)
+            | AreaEvaluation::OutOfDomain(measurement) => Some(measurement.area_m2),
+            AreaEvaluation::Invalid(_) => None,
+        }
+    }
+
+    /// Medición completa si la geometría es válida.
+    pub fn measurement(self) -> Option<AreaMeasurement> {
+        match self {
+            AreaEvaluation::WithinDomain(measurement)
+            | AreaEvaluation::OutOfDomain(measurement) => Some(measurement),
+            AreaEvaluation::Invalid(_) => None,
+        }
+    }
+
+    /// Indica si la geometría está dentro del dominio con precisión garantizada.
+    pub fn is_within_domain(self) -> bool {
+        matches!(self, AreaEvaluation::WithinDomain(_))
+    }
+
+    /// Indica si la geometría es válida pero supera el dominio validado.
+    pub fn is_out_of_domain(self) -> bool {
+        matches!(self, AreaEvaluation::OutOfDomain(_))
+    }
+
+    /// Error de geometría cuando la evaluación es inválida.
+    pub fn error(self) -> Option<AreaGeometryError> {
+        match self {
+            AreaEvaluation::Invalid(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+fn authalic_unit_vector(point: LatLng) -> [f64; 3] {
+    let lat = authalic_latitude(point.lat.to_radians());
+    let lng = point.lng.to_radians();
+    let cos_lat = lat.cos();
+    [cos_lat * lng.cos(), cos_lat * lng.sin(), lat.sin()]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Ángulo sólido con signo del triángulo esférico (a, b, c) de lados geodésicos.
+fn signed_solid_angle(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let determinant = dot3(a, cross3(b, c));
+    let denominator = 1.0 + dot3(a, b) + dot3(b, c) + dot3(c, a);
+    2.0 * determinant.atan2(denominator)
+}
+
+/// Área sobre la esfera authálica por exceso esférico exacto (triangulación en abanico).
+///
+/// La fórmula anterior integraba `(lng2 - lng1) * (2 + sin(lat1) + sin(lat2))`,
+/// que solo es exacta para aristas sobre meridianos o paralelos y subestimaba
+/// triángulos con aristas diagonales (hasta ~0.9 % a 45° y ~10 % a 85° con
+/// extensión de 1°). El exceso esférico con signo reduce el error frente al
+/// área geodésica elipsoidal a ≤ 0.01 % dentro del dominio de 1°.
+fn authalic_polygon_area_m2(points: &[LatLng]) -> f64 {
+    let vectors: Vec<[f64; 3]> = points
         .iter()
-        .map(|p| (authalic_latitude(p.lat.to_radians()), p.lng.to_radians()))
+        .map(|&point| authalic_unit_vector(point))
         .collect();
-    let mut total = 0.0;
-    for index in 0..projected.len() {
-        let (lat1, lng1) = projected[index];
-        let (lat2, lng2) = projected[(index + 1) % projected.len()];
-        total += (lng2 - lng1) * (2.0 + lat1.sin() + lat2.sin());
+    let mut iter = vectors.iter();
+    let Some(&origin) = iter.next() else {
+        return 0.0;
+    };
+    let Some(&second) = iter.next() else {
+        return 0.0;
+    };
+    let mut previous = second;
+    let mut solid_angle = 0.0;
+    for &current in iter {
+        solid_angle += signed_solid_angle(origin, previous, current);
+        previous = current;
     }
-    (total * AUTHALIC_RADIUS_M * AUTHALIC_RADIUS_M / 2.0).abs()
+    (solid_angle * AUTHALIC_RADIUS_M * AUTHALIC_RADIUS_M).abs()
+}
+
+/// Evalúa el área de un polígono simple sobre la esfera authálica GRS80 (m²).
+///
+/// La extensión se mide como `max(lat_max - lat_min, lng_max - lng_min)` de la
+/// envolvente lat/lng, sin envolver el antimeridiano. Si es ≤ 1°, el resultado
+/// es `WithinDomain` y el error relativo frente al área geodésica elipsoidal
+/// GRS80 es ≤ 0.01 % (`AREA_REL_TOLERANCE`); si supera 1°, es `OutOfDomain`
+/// y el área sigue siendo utilizable como estimación, sin garantía de
+/// precisión. Coordenadas no finitas o fuera de rango, menos de tres vértices
+/// o área nula producen `Invalid`.
+///
+/// Las aristas se interpretan como geodésicas de la esfera authálica; en
+/// polígonos cóncavos se usa triangulación en abanico con ángulos sólidos con
+/// signo. No se corrigen auto-intersecciones ni cruces de antimeridiano: un
+/// polígono que cruza el antimeridiano queda fuera del dominio.
+pub fn evaluate_polygon_area(points: &[LatLng]) -> AreaEvaluation {
+    if points.len() < 3 {
+        return AreaEvaluation::Invalid(AreaGeometryError::TooFewVertices);
+    }
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lng = f64::INFINITY;
+    let mut max_lng = f64::NEG_INFINITY;
+    for point in points {
+        if !point.lat.is_finite() || !point.lng.is_finite() {
+            return AreaEvaluation::Invalid(AreaGeometryError::NonFinite);
+        }
+        if !(-90.0..=90.0).contains(&point.lat) {
+            return AreaEvaluation::Invalid(AreaGeometryError::LatitudeOutOfRange);
+        }
+        if !(-180.0..=180.0).contains(&point.lng) {
+            return AreaEvaluation::Invalid(AreaGeometryError::LongitudeOutOfRange);
+        }
+        min_lat = min_lat.min(point.lat);
+        max_lat = max_lat.max(point.lat);
+        min_lng = min_lng.min(point.lng);
+        max_lng = max_lng.max(point.lng);
+    }
+
+    let lat_extent_deg = max_lat - min_lat;
+    let lng_extent_deg = max_lng - min_lng;
+    let max_extent_deg = lat_extent_deg.max(lng_extent_deg);
+    let area_m2 = authalic_polygon_area_m2(points);
+    let scale_m = max_extent_deg.to_radians() * AUTHALIC_RADIUS_M;
+    // Descarta ruido de coma flotante en polígonos degenerados (p. ej. alineados
+    // sobre un mismo meridiano), sin afectar polígonos reales de cualquier tamaño.
+    let degenerate_eps_m2 = scale_m * scale_m * 1e-12;
+    if !area_m2.is_finite() || area_m2 <= degenerate_eps_m2 {
+        return AreaEvaluation::Invalid(AreaGeometryError::Degenerate);
+    }
+
+    let measurement = AreaMeasurement {
+        area_m2,
+        lat_extent_deg,
+        lng_extent_deg,
+        max_extent_deg,
+    };
+    if max_extent_deg <= AREA_VALIDATED_MAX_EXTENT_DEG {
+        AreaEvaluation::WithinDomain(measurement)
+    } else {
+        AreaEvaluation::OutOfDomain(measurement)
+    }
+}
+
+/// Área de un polígono simple sobre la esfera authálica GRS80 (m²).
+///
+/// Se mantiene por compatibilidad con consumidores que solo necesitan el valor
+/// escalar. Devuelve 0.0 para geometrías inválidas y no distingue si el
+/// polígono está dentro o fuera del dominio de precisión de 1°; usa
+/// `evaluate_polygon_area` para conocer el estado de precisión.
+pub fn polygon_area_m2(points: &[LatLng]) -> f64 {
+    match evaluate_polygon_area(points) {
+        AreaEvaluation::WithinDomain(measurement) | AreaEvaluation::OutOfDomain(measurement) => {
+            measurement.area_m2
+        }
+        AreaEvaluation::Invalid(_) => 0.0,
+    }
 }
 
 pub fn resolution_at_zoom(zoom: f64, latitude_deg: f64) -> f64 {
@@ -733,5 +951,310 @@ mod tests {
     #[test]
     fn ctm12_format_reports_out_of_domain() {
         assert_eq!(format_ctm12(40.0, -100.0), "Fuera de dominio CTM12");
+    }
+
+    fn rect(lat: f64, lng: f64, dlat: f64, dlng: f64) -> Vec<LatLng> {
+        vec![
+            LatLng::new(lat, lng),
+            LatLng::new(lat, lng + dlng),
+            LatLng::new(lat + dlat, lng + dlng),
+            LatLng::new(lat + dlat, lng),
+        ]
+    }
+
+    fn triangle(lat: f64, lng: f64, dlat: f64, dlng: f64) -> Vec<LatLng> {
+        vec![
+            LatLng::new(lat, lng),
+            LatLng::new(lat, lng + dlng),
+            LatLng::new(lat + dlat, lng),
+        ]
+    }
+
+    fn assert_area_matches(label: &str, points: &[LatLng], expected_m2: f64, tolerance: f64) {
+        let evaluation = evaluate_polygon_area(points);
+        let measurement = evaluation
+            .measurement()
+            .unwrap_or_else(|| panic!("{label}: geometría inválida: {evaluation:?}"));
+        let relative = (measurement.area_m2 - expected_m2).abs() / expected_m2;
+        assert!(
+            relative <= tolerance,
+            "{label}: area={} esperado={expected_m2} rel={relative}",
+            measurement.area_m2
+        );
+    }
+
+    #[test]
+    fn area_reference_vectors_within_one_degree() {
+        // Valores independientes de GeographicLib PolygonArea sobre GRS80
+        // (a=6378137, f=1/298.257222101) con aristas geodésicas.
+        let cases: Vec<(&str, Vec<LatLng>, f64)> = vec![
+            (
+                "rect 0.01° en 4°",
+                rect(4.0, -74.0, 0.01, 0.01),
+                1_227_981.484,
+            ),
+            (
+                "rect 0.01° en ecuador",
+                rect(0.0, 0.0, 0.01, 0.01),
+                1_230_907.205,
+            ),
+            (
+                "rect 0.01° con anillo cerrado",
+                vec![
+                    LatLng::new(4.0, -74.0),
+                    LatLng::new(4.0, -73.99),
+                    LatLng::new(4.01, -73.99),
+                    LatLng::new(4.01, -74.0),
+                    LatLng::new(4.0, -74.0),
+                ],
+                1_227_981.484,
+            ),
+            (
+                "rect 1° en ecuador",
+                rect(0.0, 0.0, 1.0, 1.0),
+                12_308_778_361.064,
+            ),
+            (
+                "rect 1° en 4°",
+                rect(4.0, -74.0, 1.0, 1.0),
+                12_272_294_888.735,
+            ),
+            (
+                "rect 1° en 45°",
+                rect(45.0, -74.0, 1.0, 1.0),
+                8_686_379_301.743,
+            ),
+            (
+                "rect 1° en 60°",
+                rect(60.0, 25.0, 1.0, 1.0),
+                6_122_943_163.175,
+            ),
+            (
+                "rect 1° en 70°",
+                rect(70.0, -150.0, 1.0, 1.0),
+                4_157_942_715.154,
+            ),
+            (
+                "rect 1° en 80°",
+                rect(80.0, -60.0, 1.0, 1.0),
+                2_058_174_639.583,
+            ),
+            (
+                "rect 1° en -33.9°",
+                rect(-33.9, 151.0, 1.0, 1.0),
+                10_317_915_162.326,
+            ),
+            (
+                "rect 0.999° en 4°",
+                rect(4.0, -74.0, 0.999, 0.999),
+                12_247_770_448.558,
+            ),
+            (
+                "rect 0.99° en 70°",
+                rect(70.0, -150.0, 0.99, 0.99),
+                4_076_205_433.750,
+            ),
+            (
+                "rect 1° x 0.01° en 70°",
+                rect(70.0, -150.0, 1.0, 0.01),
+                41_581_184.889,
+            ),
+            (
+                "triángulo 1° en ecuador",
+                triangle(0.0, 0.0, 1.0, 1.0),
+                6_154_854_786.518,
+            ),
+            (
+                "triángulo 1° en 45°",
+                triangle(45.0, -74.0, 1.0, 1.0),
+                4_381_633_642.763,
+            ),
+            (
+                "triángulo 1° en 70°",
+                triangle(70.0, -150.0, 1.0, 1.0),
+                2_130_167_365.539,
+            ),
+            (
+                "triángulo 1° en 85°",
+                triangle(85.0, -74.0, 1.0, 1.0),
+                543_596_298.801,
+            ),
+            (
+                "polígono cóncavo en 4°",
+                vec![
+                    LatLng::new(4.0, -74.0),
+                    LatLng::new(4.0, -73.98),
+                    LatLng::new(4.01, -73.98),
+                    LatLng::new(4.01, -73.99),
+                    LatLng::new(4.02, -73.99),
+                    LatLng::new(4.02, -74.0),
+                ],
+                3_683_922.322,
+            ),
+        ];
+        for (label, points, expected) in &cases {
+            let evaluation = evaluate_polygon_area(points);
+            assert!(
+                evaluation.is_within_domain(),
+                "{label}: se esperaba WithinDomain, fue {evaluation:?}"
+            );
+            assert_area_matches(label, points, *expected, AREA_REL_TOLERANCE);
+        }
+    }
+
+    #[test]
+    fn area_domain_boundary_is_one_degree_in_either_axis() {
+        let within = evaluate_polygon_area(&rect(4.0, -74.0, 1.0, 1.0));
+        let measurement = within.measurement().expect("medición válida");
+        assert_eq!(measurement.lat_extent_deg, 1.0);
+        assert_eq!(measurement.lng_extent_deg, 1.0);
+        assert_eq!(measurement.max_extent_deg, 1.0);
+        assert!(within.is_within_domain());
+
+        let near = evaluate_polygon_area(&rect(4.0, -74.0, 0.999_9, 0.999_9));
+        assert!(near.is_within_domain());
+
+        for (dlat, dlng) in [(1.000_1, 0.5), (0.5, 1.000_1), (1.01, 1.01), (2.0, 2.0)] {
+            let outside = evaluate_polygon_area(&rect(4.0, -74.0, dlat, dlng));
+            let measurement = outside.measurement().expect("medición fuera de dominio");
+            assert!(outside.is_out_of_domain());
+            assert_eq!(outside.error(), None);
+            assert!(measurement.max_extent_deg > AREA_VALIDATED_MAX_EXTENT_DEG);
+            assert!(measurement.area_m2 > 0.0);
+        }
+
+        let crossing_antimeridian = vec![
+            LatLng::new(0.0, 179.5),
+            LatLng::new(0.0, -179.5),
+            LatLng::new(0.5, -179.5),
+            LatLng::new(0.5, 179.5),
+        ];
+        let evaluation = evaluate_polygon_area(&crossing_antimeridian);
+        assert!(evaluation.is_out_of_domain());
+        assert!(
+            evaluation
+                .measurement()
+                .is_some_and(|m| m.lng_extent_deg > 300.0)
+        );
+    }
+
+    #[test]
+    fn area_out_of_domain_remains_usable_as_estimate() {
+        let cases = [
+            (rect(4.0, -74.0, 2.0, 2.0), 49_056_391_735.033),
+            (rect(0.0, 0.0, 5.0, 5.0), 307_541_813_537.497),
+            (rect(60.0, 25.0, 5.0, 5.0), 143_429_416_883.333),
+        ];
+        for (points, expected) in &cases {
+            let evaluation = evaluate_polygon_area(points);
+            assert!(evaluation.is_out_of_domain());
+            let area = evaluation.area_m2().expect("área fuera de dominio");
+            let relative = (area - expected).abs() / expected;
+            assert!(
+                relative <= 1e-3,
+                "area={area} esperado={expected} rel={relative}"
+            );
+        }
+        let large = evaluate_polygon_area(&rect(4.0, -74.0, 2.0, 2.0));
+        assert_eq!(
+            polygon_area_m2(&rect(4.0, -74.0, 2.0, 2.0)),
+            large.area_m2().expect("estimación")
+        );
+    }
+
+    #[test]
+    fn area_rejects_invalid_geometry() {
+        let short = [LatLng::new(4.0, -74.0), LatLng::new(4.1, -74.0)];
+        assert_eq!(
+            evaluate_polygon_area(&short),
+            AreaEvaluation::Invalid(AreaGeometryError::TooFewVertices)
+        );
+        assert_eq!(evaluate_polygon_area(&[]).area_m2(), None);
+
+        let non_finite = [
+            LatLng::new(4.0, -74.0),
+            LatLng::new(f64::NAN, -73.9),
+            LatLng::new(4.1, -73.9),
+        ];
+        assert_eq!(
+            evaluate_polygon_area(&non_finite),
+            AreaEvaluation::Invalid(AreaGeometryError::NonFinite)
+        );
+        let infinite = [
+            LatLng::new(4.0, -74.0),
+            LatLng::new(4.0, f64::INFINITY),
+            LatLng::new(4.1, -73.9),
+        ];
+        assert_eq!(
+            evaluate_polygon_area(&infinite),
+            AreaEvaluation::Invalid(AreaGeometryError::NonFinite)
+        );
+
+        let bad_lat = [
+            LatLng::new(4.0, -74.0),
+            LatLng::new(90.5, -73.9),
+            LatLng::new(4.1, -73.9),
+        ];
+        assert_eq!(
+            evaluate_polygon_area(&bad_lat),
+            AreaEvaluation::Invalid(AreaGeometryError::LatitudeOutOfRange)
+        );
+        let bad_lng = [
+            LatLng::new(4.0, -74.0),
+            LatLng::new(4.0, 180.5),
+            LatLng::new(4.1, -73.9),
+        ];
+        assert_eq!(
+            evaluate_polygon_area(&bad_lng),
+            AreaEvaluation::Invalid(AreaGeometryError::LongitudeOutOfRange)
+        );
+
+        let degenerate_meridian = [
+            LatLng::new(4.0, -74.0),
+            LatLng::new(4.5, -74.0),
+            LatLng::new(5.0, -74.0),
+        ];
+        let evaluation = evaluate_polygon_area(&degenerate_meridian);
+        assert_eq!(
+            evaluation,
+            AreaEvaluation::Invalid(AreaGeometryError::Degenerate)
+        );
+        assert_eq!(evaluation.error(), Some(AreaGeometryError::Degenerate));
+        assert!(!evaluation.is_within_domain());
+        assert!(!evaluation.is_out_of_domain());
+        assert_eq!(polygon_area_m2(&degenerate_meridian), 0.0);
+
+        let duplicates = [
+            LatLng::new(4.0, -74.0),
+            LatLng::new(4.0, -74.0),
+            LatLng::new(4.0, -74.0),
+        ];
+        assert_eq!(
+            evaluate_polygon_area(&duplicates),
+            AreaEvaluation::Invalid(AreaGeometryError::Degenerate)
+        );
+        assert_eq!(polygon_area_m2(&non_finite), 0.0);
+        assert_eq!(polygon_area_m2(&bad_lat), 0.0);
+    }
+
+    #[test]
+    fn area_typed_status_matches_scalar_wrapper() {
+        let small = rect(4.0, -74.0, 0.01, 0.01);
+        let evaluation = evaluate_polygon_area(&small);
+        assert!(evaluation.is_within_domain());
+        assert!((polygon_area_m2(&small) - evaluation.area_m2().expect("área")) < 1e-9);
+
+        let big = rect(4.0, -74.0, 2.0, 2.0);
+        assert!(evaluate_polygon_area(&big).is_out_of_domain());
+        assert!(
+            (polygon_area_m2(&big) - evaluate_polygon_area(&big).area_m2().expect("área")) < 1e-6
+        );
+
+        let short = [LatLng::new(4.0, -74.0), LatLng::new(4.1, -74.0)];
+        assert_eq!(polygon_area_m2(&short), 0.0);
+        assert!(matches!(
+            evaluate_polygon_area(&short),
+            AreaEvaluation::Invalid(AreaGeometryError::TooFewVertices)
+        ));
     }
 }
