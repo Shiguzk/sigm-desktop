@@ -14,7 +14,7 @@
 | 0.6.3 Pruebas de integración HTTP sin Internet | Completada | `report-0.6.3.md`; 10 pruebas offline en `crates/sigm-sources/tests/http_integration.rs` y 9 en `sigm-app` |
 | 0.6.4 Guía de uso y proyecto de ejemplo | Completada | `report-0.6.4.md`; `docs/GUIA-DE-USO.md`, `examples/proyecto-ejemplo.json`, `seed_demo_fixture` |
 | 0.6.5 Capturas PNG/GIF de la app real | Completada | `docs/CAPTURAS.md`; 3 PNG 1360×840 y GIF 960×592 (12 frames, 2,96 MB) capturados con `scripts/capture_demo.ps1` y verificados con `scripts/verify_assets.py` (`assets OK`) |
-| 0.6.6 Instalador Windows x64 con CI | Parcial: local verificado; G6 pendiente de VM/Sandbox limpia y CI remoto | Esta página y `docs/INSTALADOR-VERIFICACION.md` |
+| 0.6.6 Instalador Windows x64 con CI | Completada (G6: perfil limpio local + runner Windows x64 limpio de GitHub Actions) | Esta página, `docs/INSTALADOR-VERIFICACION.md` y runs de CI 52056997198 / 52057599211 |
 
 ## Verificación ejecutada el 2026-12-26
 
@@ -28,7 +28,7 @@ Todos los comandos se ejecutaron en `E:\Dev\sigm-desktop` con exit code 0.
 | `cargo test --workspace --locked` | 111 passed, 0 failed, 5 ignored |
 | `cargo clippy --workspace --all-targets -- -D warnings` | OK, 0 warnings |
 | `cargo build --release -p sigm-app --locked` | OK; `target\release\sigm-desktop.exe` = 23 915 008 bytes |
-| `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1` | OK; `dist\SIGM-Desktop-0.6.0-setup-x64.exe` = 9 222 985 bytes, SHA-256 `bb30e80704d50bd828b7e983ea65f828a815f7fea16d30bf9bbf515a37db20fa` |
+| `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1` | OK; `dist\SIGM-Desktop-0.6.0-setup-x64.exe` = 9 223 152 bytes, SHA-256 `a909b19d648c3149f624147fb9db0ad6006e0f2495da7c0afdf7a46e88bcab45` (build local final con README definitivo) |
 | `powershell -ExecutionPolicy Bypass -File scripts\test_installer.ps1` | **PASS**, exit 0 (perfil limpio local) |
 | `target\release\sigm-desktop.exe --self-check` con `SIGM_DATA_DIR` limpio | exit 0; `self-check.txt` con `status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok` |
 
@@ -82,10 +82,15 @@ arcgis_client=ok
 - Ajustes manuales: agrupación de dígitos en `geodesy.rs` y `arcgis_layers.rs`; `#[expect(clippy::too_many_arguments, reason = "firma de dibujo de imagen PDF existente")]` en `pdf.rs`; alias `type LayerGroupRows` en `main.rs`.
 - No se añadió `#[allow]` ni `.unwrap()`/`.expect()` en producción.
 
-## Pendientes que impiden declarar G6 cumplido
+## CI y runner Windows x64 limpio (G6)
 
-1. **Prueba en Windows x64 limpio (VM/Windows Sandbox)**: no ejecutada. En este equipo `C:\Windows\System32\WindowsSandbox.exe` no existe. La prueba local de `scripts\test_installer.ps1` es un perfil limpio local, no una máquina limpia.
-2. **CI remoto**: workflow `CI` en verde en `main` para el commit `95a3f5a` (run `52056997198`, job Test Windows x64: formato, clippy y 111 pruebas OK). El job `package` con prueba de instalador en runner limpio se ejecuta vía `workflow_dispatch`; su resultado se registra al cierre.
-4. **Pruebas live**: las 5 pruebas marcadas `#[ignore]` siguen sin ejecutarse.
+- **Run 52056997198** (push a main, commit `95a3f5a`): **success** (5m11s). Job `Test (Windows x64)`: formato, clippy -D warnings y 111 pruebas OK.
+- **Run 52057591578** (push a main, commit `7e0f0df`): **success**. Job `Test (Windows x64)` en verde.
+- **Run 52057599211** (`workflow_dispatch` sobre main, commit `7e0f0df`): **success** (7m). Jobs:
+  - `Test (Windows x64)`: 1m45s, formato + clippy + pruebas OK.
+  - `Instalador Windows x64`: 5m36s. Compiló el release, construyó el instalador con Inno Setup y ejecutó en el runner **Windows x64 limpio** `scripts\test_installer.ps1`: **PASS** con instalación silenciosa, verificación de archivos y hash, `--self-check` (`status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok`), smoke GUI con `smoke.png` de 779 558 bytes, desinstalación silenciosa y sin accesos directos residuales. No se usó el fallback `-SkipGui`.
+  - Artefacto subido: `SIGM-Desktop-0.6.0-setup-x64` (instalador 9 152 354 bytes, SHA-256 `4a7843b340176f2ecd7748e3c18f92b13740182810bb98fa711d1210329a695b`; exe instalado SHA-256 `f18beea24ab30dbb8dc25a7bb3395225af04f92d9addf691120950ccd282daab`, distinto al build local por diferencias de toolchain/entorno del runner).
 
-El tag/release 0.6.0 queda bloqueado hasta recibir la evidencia de la VM/Windows Sandbox limpia y el CI en verde.
+### Estado de G6
+
+La prueba en Windows x64 limpio se cumplió en un runner hospedado de GitHub Actions (`windows-latest`), que es una VM Windows x64 limpia. El equipo local no tiene `WindowsSandbox.exe` ni permisos de Hyper-V, por lo que la evidencia limpia proviene del runner; la prueba local de perfil limpio también pasó (ver `docs/INSTALADOR-VERIFICACION.md`). Las 5 pruebas `#[ignore]` (live ANM/ArcGIS y `seed_demo_fixture`) siguen sin ejecutarse por diseño.

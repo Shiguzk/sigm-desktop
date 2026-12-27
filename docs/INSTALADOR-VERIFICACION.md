@@ -10,12 +10,12 @@
 | Artefacto | Tamaño | SHA-256 |
 |---|---:|---|
 | `target\release\sigm-desktop.exe` | 23 915 008 bytes | `1d71c3ac355e84789b894d5cd04c7d22f095443c380fd6e236a40bca0cb2ef3f` |
-| `dist\SIGM-Desktop-0.6.0-setup-x64.exe` | 9 222 985 bytes | `bb30e80704d50bd828b7e983ea65f828a815f7fea16d30bf9bbf515a37db20fa` |
+| `dist\SIGM-Desktop-0.6.0-setup-x64.exe` (build local final) | 9 223 152 bytes | `a909b19d648c3149f624147fb9db0ad6006e0f2495da7c0afdf7a46e88bcab45` |
 
 `dist\SHA256SUMS.txt`:
 
 ```text
-bb30e80704d50bd828b7e983ea65f828a815f7fea16d30bf9bbf515a37db20fa  SIGM-Desktop-0.6.0-setup-x64.exe
+a909b19d648c3149f624147fb9db0ad6006e0f2495da7c0afdf7a46e88bcab45  SIGM-Desktop-0.6.0-setup-x64.exe
 ```
 
 Estos valores corresponden al **build final**, compilado después de actualizar `README.md` y re-probado con `test_installer.ps1`. Un primer build previo a la actualización de `README.md` produjo el hash `ab38be1fec9625b2a0281750dc1fd3ce712cc0f32d0303bdc6bfd72365a4b0c2` (9 222 661 bytes), que quedó reemplazado.
@@ -105,14 +105,16 @@ arcgis_client=ok
 ## Alcance de la prueba
 
 - **Probado:** perfil limpio local. El instalador se instaló en `E:\Temp\opencode\sigm-installer-test\install` con `SIGM_DATA_DIR=E:\Temp\opencode\sigm-installer-test\data`, verificando instalación silenciosa, archivos instalados, hash del exe, `--self-check`, apertura de la ventana GUI (captura 1376x879, 1 839 294 bytes, píxel central RGB 64,85,140), cierre limpio, desinstalación silenciosa y ausencia del acceso directo.
-- **No probado:** máquina/VM Windows x64 limpia ni Windows Sandbox. `C:\Windows\System32\WindowsSandbox.exe` no existe en este equipo. Por tanto **G6 no se declara cumplido** y el tag/release 0.6.0 queda bloqueado.
+- **No aplica como limitación de G6:** la prueba en Windows x64 limpio se realizó en el runner hospedado de GitHub Actions (ver sección siguiente). En el equipo local no existe `C:\Windows\System32\WindowsSandbox.exe` ni permisos de Hyper-V, por lo que la evidencia limpia proviene del runner.
 
-## Limitación y siguiente paso
+El instalador y el exe no están firmados; SmartScreen puede advertir.
 
-Antes de publicar el release, ejecutar en una VM/Windows Sandbox Windows x64 limpia (idealmente sin red):
+## Prueba en Windows x64 limpio (GitHub Actions)
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\test_installer.ps1
-```
-
-y adjuntar el nuevo `resultado.txt` y `smoke.png` a este informe. El instalador y el exe no están firmados; SmartScreen puede advertir.
+- **Run:** CI `52057599211` (`workflow_dispatch`, main commit `7e0f0df`), job `Instalador Windows x64`, duración 5m36s, conclusión **success**.
+- **Runner:** `windows-latest` de GitHub Actions (VM Windows x64 limpia, usuario `runneradmin`, directorio temporal `D:\a\_temp\sigm-installer-test`).
+- **Comando:** `powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-test"` (sin `-SkipGui`; el fallback no se activó).
+- **Artefacto CI (descargado y verificado):** `SIGM-Desktop-0.6.0-setup-x64.exe`, 9 152 354 bytes, SHA-256 `4a7843b340176f2ecd7748e3c18f92b13740182810bb98fa711d1210329a695b`; `SHA256SUMS.txt` coincide. Exe instalado SHA-256 `f18beea24ab30dbb8dc25a7bb3395225af04f92d9addf691120950ccd282daab`.
+- **Resultado:** **PASS** — instalación silenciosa, archivos instalados + hash, `--self-check` (`status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok`), smoke GUI con `smoke.png` de 779 558 bytes, desinstalación silenciosa y sin accesos directos residuales.
+- **Diferencia de hash:** el instalador del runner difiere del build local porque el entorno/toolchain de compilación y el empaquetado pueden variar; ambos construyen el mismo código y pasan `test_installer.ps1`.
+- **Limitación local:** en el equipo de desarrollo no existe `C:\Windows\System32\WindowsSandbox.exe` ni permisos de Hyper-V; la evidencia de Windows x64 limpio es la del runner hospedado.

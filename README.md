@@ -16,7 +16,7 @@ El objetivo es doble: practicar Rust y arquitectura de software construyendo una
 
 - Workspace Rust con 5 crates, edition 2024.
 - Verificado en Windows 11 x64: `cargo test --workspace --locked` (111 pruebas OK, 0 fallos, 5 ignoradas), `cargo clippy --workspace --all-targets -- -D warnings` sin warnings y `cargo build --release -p sigm-app --locked` correcto.
-- Instalador Windows x64: `dist\SIGM-Desktop-0.6.0-setup-x64.exe`, generado con [`scripts/build_installer.ps1`](scripts/build_installer.ps1) (requiere Inno Setup 6). Instalación silenciosa, `--self-check`, arranque de la GUI y desinstalación verificados en perfil limpio local con [`scripts/test_installer.ps1`](scripts/test_installer.ps1); la prueba en VM/Windows Sandbox limpia está pendiente y el gate G6 no se declara cerrado.
+- Instalador Windows x64: `dist\SIGM-Desktop-0.6.0-setup-x64.exe`, generado con [`scripts/build_installer.ps1`](scripts/build_installer.ps1) (requiere Inno Setup 6). Instalación silenciosa, `--self-check`, arranque de la GUI y desinstalación verificados en perfil limpio local y en un runner Windows x64 limpio de GitHub Actions (`windows-latest`, workflow `CI`, job `Instalador Windows x64`) con [`scripts/test_installer.ps1`](scripts/test_installer.ps1).
 - El binario de release abre y responde en Windows.
 
 Detalle de funcionalidades, verificación y límites en [`STATUS.md`](STATUS.md). Evidencia consolidada en [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md) e informe del instalador en [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md).
