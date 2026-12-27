@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sigm_data::{Db, FeatureRecord};
+use sigm_core::time::{now_iso, parse_iso_utc_millis, unix_millis_to_iso_datetime};
+use sigm_data::{Db, FeatureRecord, LayerAvailability, LayerSyncState};
 use sigm_sources::anm::{
-    ANM_LAYERS, AnmClient, AnmLayerDef, AnmProgress, DpaNames, GeoCollection, Phase, fields_for,
-    geometry_bbox, layer_def,
+    ANM_LAYERS, AnmClient, AnmError, AnmLayerDef, AnmProgress, BASE_URL, DpaNames, GeoCollection,
+    Phase, fields_for, geometry_bbox, layer_def,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,35 +24,94 @@ pub struct LayerStatus {
     pub features: u64,
     pub bytes: u64,
     pub synced_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub last_error: Option<String>,
+    pub source: String,
+    pub availability: LayerAvailability,
+    pub version_id: Option<String>,
+    pub age_seconds: Option<u64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StatusFile {
-    #[serde(default)]
-    layers: BTreeMap<String, StatusEntry>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub staging_removed: usize,
+    pub orphans_removed: usize,
+    pub migrated_legacy: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StatusEntry {
-    features: u64,
-    bytes: u64,
-    synced_at: String,
+pub fn content_version(raw: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in raw {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn freshness_label(age_seconds: Option<u64>) -> String {
+    match age_seconds {
+        None => "sin fecha".to_string(),
+        Some(seconds) if seconds < 60 => "hace menos de 1 min".to_string(),
+        Some(seconds) if seconds < 3600 => {
+            let minutes = seconds / 60;
+            if minutes == 1 {
+                "hace 1 min".to_string()
+            } else {
+                format!("hace {minutes} min")
+            }
+        }
+        Some(seconds) if seconds < 86_400 => {
+            let hours = seconds / 3600;
+            if hours == 1 {
+                "hace 1 h".to_string()
+            } else {
+                format!("hace {hours} h")
+            }
+        }
+        Some(seconds) => {
+            let days = seconds / 86_400;
+            if days == 1 {
+                "hace 1 día".to_string()
+            } else {
+                format!("hace {days} días")
+            }
+        }
+    }
+}
+
+fn valid_file_name(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && !file_name.contains('/')
+        && !file_name.contains('\\')
+        && !file_name.contains("..")
 }
 
 pub struct AnmStore {
     root: PathBuf,
+    layers_dir: PathBuf,
+    staging_dir: PathBuf,
 }
 
 impl AnmStore {
     pub fn new(data_dir: &Path) -> Self {
-        Self { root: data_dir.join("data").join("anm") }
+        let root = data_dir.join("data").join("anm");
+        let layers_dir = root.join("layers");
+        let staging_dir = root.join("staging");
+        Self {
+            root,
+            layers_dir,
+            staging_dir,
+        }
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {
+        fs::create_dir_all(&self.layers_dir)?;
+        fs::create_dir_all(&self.staging_dir)?;
         fs::create_dir_all(&self.root)
     }
 
-    fn layer_path(&self, layer_id: &str) -> PathBuf {
+    fn legacy_path(&self, layer_id: &str) -> PathBuf {
         self.root.join(format!("{layer_id}.geojson"))
     }
 
@@ -58,37 +119,200 @@ impl AnmStore {
         self.root.join("status.json")
     }
 
-    fn read_status(&self) -> StatusFile {
-        fs::read_to_string(self.status_path())
+    pub fn prepare_file(
+        &self,
+        layer_id: &str,
+        version_id: &str,
+        raw: &[u8],
+    ) -> std::io::Result<String> {
+        self.ensure()?;
+        let tmp = self
+            .staging_dir
+            .join(format!("{layer_id}.{version_id}.geojson.tmp"));
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(raw)?;
+        file.sync_all()?;
+        drop(file);
+        let name = format!("{layer_id}.{version_id}.geojson");
+        let dest = self.layers_dir.join(&name);
+        if dest.exists() {
+            let _ = fs::remove_file(&tmp);
+            let existing = fs::metadata(&dest)?.len();
+            if existing == raw.len() as u64 {
+                return Ok(name);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("la versión {name} ya existe con otro tamaño"),
+            ));
+        }
+        if let Err(error) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(name)
+    }
+
+    pub fn remove_version_file(&self, file_name: &str) {
+        if !valid_file_name(file_name) {
+            return;
+        }
+        let _ = fs::remove_file(self.layers_dir.join(file_name));
+    }
+
+    pub fn load_geojson(&self, db: &Db, layer_id: &str) -> Option<GeoCollection> {
+        match db.layer_sync(layer_id) {
+            Ok(Some(state)) => {
+                let file = state.data_file?;
+                read_collection(&self.layers_dir.join(file))
+            }
+            Ok(None) => read_collection(&self.legacy_path(layer_id)),
+            Err(_) => None,
+        }
+    }
+
+    pub fn recover(&self, db: &Db) -> std::io::Result<RecoveryReport> {
+        self.ensure()?;
+        let mut report = RecoveryReport::default();
+
+        if let Ok(entries) = fs::read_dir(&self.staging_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    continue;
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => report.staging_removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let referenced: BTreeSet<String> = db
+            .all_layer_sync()
+            .map_err(|error| std::io::Error::other(error.to_string()))?
+            .into_iter()
+            .filter_map(|state| state.data_file)
+            .collect();
+        if let Ok(entries) = fs::read_dir(&self.layers_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("geojson") {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if referenced.contains(name) {
+                    continue;
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => report.orphans_removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let status_path = self.status_path();
+        let legacy_status: Option<Value> = fs::read_to_string(&status_path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    }
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+        for def in &ANM_LAYERS {
+            let existing = db
+                .layer_sync(def.id)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if existing.is_some() {
+                continue;
+            }
+            let legacy_file = self.legacy_path(def.id);
+            let size = fs::metadata(&legacy_file)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            if size <= 64 {
+                continue;
+            }
+            let count = db
+                .layer_count(def.id)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if count == 0 {
+                continue;
+            }
+            let raw = fs::read(&legacy_file)?;
+            let version = content_version(&raw);
+            let data_file = self.prepare_file(def.id, &version, &raw)?;
+            let synced_at = legacy_status
+                .as_ref()
+                .and_then(|status| status.get("layers"))
+                .and_then(|layers| layers.get(def.id))
+                .and_then(|entry| entry.get("synced_at"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let state = LayerSyncState {
+                layer_id: def.id.to_string(),
+                source: BASE_URL.to_string(),
+                availability: LayerAvailability::Available,
+                version_id: Some(version),
+                data_file: Some(data_file),
+                features: count,
+                bytes: raw.len() as u64,
+                last_attempt_at: synced_at.clone(),
+                last_success_at: synced_at,
+                last_error: None,
+            };
+            db.save_layer_sync(&state)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let _ = fs::remove_file(&legacy_file);
+            report.migrated_legacy += 1;
+        }
 
-    fn write_status(&self, status: &StatusFile) -> std::io::Result<()> {
-        let raw = serde_json::to_vec_pretty(status)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        fs::write(self.status_path(), raw)
-    }
+        if status_path.exists() {
+            let all_migrated = legacy_status
+                .as_ref()
+                .and_then(|status| status.get("layers"))
+                .and_then(Value::as_object)
+                .map(|layers| {
+                    layers
+                        .keys()
+                        .all(|id| db.layer_sync(id).ok().flatten().is_some())
+                })
+                .unwrap_or(true);
+            if report.migrated_legacy > 0 || all_migrated {
+                let _ = fs::remove_file(&status_path);
+            }
+        }
 
-    fn write_geojson(&self, layer_id: &str, raw: &[u8]) -> std::io::Result<()> {
-        fs::write(self.layer_path(layer_id), raw)
-    }
-
-    pub fn load_geojson(&self, layer_id: &str) -> Option<GeoCollection> {
-        let raw = fs::read_to_string(self.layer_path(layer_id)).ok()?;
-        serde_json::from_str(&raw).ok()
+        Ok(report)
     }
 
     pub fn statuses(&self, db: &Db) -> Vec<LayerStatus> {
-        let status = self.read_status();
+        let states: BTreeMap<String, LayerSyncState> = db
+            .all_layer_sync()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|state| (state.layer_id.clone(), state))
+            .collect();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0);
         ANM_LAYERS
             .iter()
             .map(|def| {
-                let bytes = fs::metadata(self.layer_path(def.id))
-                    .map(|meta| meta.len())
-                    .unwrap_or(0);
-                let entry = status.layers.get(def.id);
+                let state = states.get(def.id);
+                let availability = state
+                    .map(|s| s.availability)
+                    .unwrap_or(LayerAvailability::Never);
+                let last_success_at = state.and_then(|s| s.last_success_at.clone());
+                let age_seconds = last_success_at
+                    .as_deref()
+                    .and_then(parse_iso_utc_millis)
+                    .map(|millis| ((now_ms - millis).max(0) / 1000) as u64);
+                let source = state
+                    .map(|s| s.source.clone())
+                    .filter(|source| !source.is_empty())
+                    .unwrap_or_else(|| BASE_URL.to_string());
                 LayerStatus {
                     id: def.id.to_string(),
                     name: def.name.to_string(),
@@ -97,22 +321,408 @@ impl AnmStore {
                         sigm_sources::anm::GeometryKind::Polygon => "polygon".into(),
                     },
                     color: def.color.to_string(),
-                    synced: bytes > 64,
-                    features: db.layer_count(def.id).unwrap_or(0),
-                    bytes,
-                    synced_at: entry.map(|e| e.synced_at.clone()),
+                    synced: availability == LayerAvailability::Available,
+                    features: state.map(|s| s.features).unwrap_or(0),
+                    bytes: state.map(|s| s.bytes).unwrap_or(0),
+                    synced_at: last_success_at.clone(),
+                    last_attempt_at: state.and_then(|s| s.last_attempt_at.clone()),
+                    last_error: state.and_then(|s| s.last_error.clone()),
+                    source,
+                    availability,
+                    version_id: state.and_then(|s| s.version_id.clone()),
+                    age_seconds,
+                    last_success_at,
                 }
             })
             .collect()
     }
 }
 
+fn read_collection(path: &Path) -> Option<GeoCollection> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
     Progress(AnmProgress),
-    LayerDone { layer_id: String, features: u64, bytes: u64 },
-    LayerFailed { layer_id: String, message: String },
-    Finished { total_features: u64, took_ms: u64 },
+    LayerDone {
+        layer_id: String,
+        features: u64,
+        bytes: u64,
+    },
+    LayerFailed {
+        layer_id: String,
+        message: String,
+        kept_previous: bool,
+    },
+    Finished {
+        total_features: u64,
+        took_ms: u64,
+    },
+}
+
+pub trait LayerSource {
+    fn fetch(
+        &self,
+        def: &AnmLayerDef,
+        progress: &mut dyn FnMut(AnmProgress),
+    ) -> Result<GeoCollection, AnmError>;
+}
+
+impl LayerSource for AnmClient {
+    fn fetch(
+        &self,
+        def: &AnmLayerDef,
+        progress: &mut dyn FnMut(AnmProgress),
+    ) -> Result<GeoCollection, AnmError> {
+        self.fetch_layer(def, |item| progress(item))
+    }
+}
+
+fn validate_position(value: &Value, index: usize) -> Result<(), String> {
+    let Some(pair) = value.as_array() else {
+        return Err(format!("registro {index}: coordenada inválida"));
+    };
+    if pair.len() < 2 {
+        return Err(format!("registro {index}: coordenada incompleta"));
+    }
+    let Some(x) = pair[0].as_f64().filter(|value| value.is_finite()) else {
+        return Err(format!("registro {index}: longitud no finita"));
+    };
+    let Some(y) = pair[1].as_f64().filter(|value| value.is_finite()) else {
+        return Err(format!("registro {index}: latitud no finita"));
+    };
+    if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
+        return Err(format!("registro {index}: coordenada fuera de rango"));
+    }
+    Ok(())
+}
+
+fn validate_positions(value: &Value, index: usize) -> Result<(), String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!("registro {index}: lista de coordenadas inválida"));
+    };
+    for item in items {
+        validate_position(item, index)?;
+    }
+    Ok(())
+}
+
+fn validate_rings(value: &Value, index: usize) -> Result<(), String> {
+    let Some(rings) = value.as_array() else {
+        return Err(format!(
+            "registro {index}: anillos de coordenadas inválidos"
+        ));
+    };
+    for ring in rings {
+        validate_positions(ring, index)?;
+    }
+    Ok(())
+}
+
+fn validate_polygons(value: &Value, index: usize) -> Result<(), String> {
+    let Some(polygons) = value.as_array() else {
+        return Err(format!("registro {index}: polígonos inválidos"));
+    };
+    for polygon in polygons {
+        validate_rings(polygon, index)?;
+    }
+    Ok(())
+}
+
+pub fn validate_collection(collection: &GeoCollection) -> Result<(), String> {
+    if collection.kind != "FeatureCollection" {
+        return Err(format!("esquema inesperado: type={:?}", collection.kind));
+    }
+    if collection.features.is_empty() {
+        return Err("la ANM no devolvió registros".into());
+    }
+    for (index, feature) in collection.features.iter().enumerate() {
+        let Some(geometry) = feature.geometry.as_ref().and_then(Value::as_object) else {
+            return Err(format!("registro {index}: geometría ausente o inválida"));
+        };
+        let Some(kind) = geometry.get("type").and_then(Value::as_str) else {
+            return Err(format!("registro {index}: tipo de geometría ausente"));
+        };
+        let Some(coordinates) = geometry.get("coordinates") else {
+            return Err(format!("registro {index}: coordenadas ausentes"));
+        };
+        match kind {
+            "Point" => validate_position(coordinates, index)?,
+            "MultiPoint" | "LineString" => validate_positions(coordinates, index)?,
+            "MultiLineString" | "Polygon" => validate_rings(coordinates, index)?,
+            "MultiPolygon" => validate_polygons(coordinates, index)?,
+            other => {
+                return Err(format!(
+                    "registro {index}: geometría no soportada type={other:?}"
+                ));
+            }
+        }
+        if feature.properties.is_none() {
+            return Err(format!("registro {index}: propiedades ausentes"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncSummary {
+    pub updated: usize,
+    pub failed: usize,
+    pub total_features: u64,
+}
+
+fn emit(tx: Option<&Sender<SyncEvent>>, event: SyncEvent) {
+    if let Some(tx) = tx {
+        let _ = tx.send(event);
+    }
+}
+
+fn fail_layer(db: &Db, def: &AnmLayerDef, message: &str) -> bool {
+    let mut attempted_at = now_iso();
+    if let Ok(Some(previous)) = db.layer_sync(def.id) {
+        if previous.last_attempt_at.as_deref() == Some(attempted_at.as_str()) {
+            if let Some(millis) = parse_iso_utc_millis(&attempted_at) {
+                attempted_at = unix_millis_to_iso_datetime(millis + 1000);
+            }
+        }
+    }
+    let _ = db.record_layer_failure(def.id, BASE_URL, &attempted_at, message);
+    db.layer_sync(def.id)
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.last_success_at.is_some())
+}
+
+pub fn run_sync(
+    db: &mut Db,
+    store: &AnmStore,
+    source: &dyn LayerSource,
+    layer_ids: &[String],
+    tx: Option<&Sender<SyncEvent>>,
+) -> SyncSummary {
+    let started = Instant::now();
+    let mut summary = SyncSummary::default();
+
+    if let Err(error) = store.recover(db) {
+        emit(
+            tx,
+            SyncEvent::LayerFailed {
+                layer_id: String::new(),
+                message: format!("Recuperando archivos locales: {error}"),
+                kept_previous: false,
+            },
+        );
+    }
+
+    let mut dpa = DpaNames::default();
+    for id in ["departamento", "municipio"] {
+        if let Some(collection) = store.load_geojson(db, id) {
+            dpa.remember(id, &collection);
+        }
+    }
+
+    for layer_id in layer_ids {
+        let Some(def) = layer_def(layer_id) else {
+            emit(
+                tx,
+                SyncEvent::LayerFailed {
+                    layer_id: layer_id.clone(),
+                    message: "Capa desconocida".into(),
+                    kept_previous: false,
+                },
+            );
+            summary.failed += 1;
+            continue;
+        };
+
+        emit(
+            tx,
+            SyncEvent::Progress(AnmProgress {
+                layer_id: def.id.to_string(),
+                phase: Phase::Start,
+                fetched: 0,
+                total: 0,
+                message: None,
+            }),
+        );
+
+        let mut last_emit = Instant::now() - std::time::Duration::from_secs(1);
+        let fetched = source.fetch(def, &mut |progress| {
+            if last_emit.elapsed().as_millis() >= 250 || progress.fetched == progress.total {
+                last_emit = Instant::now();
+                emit(tx, SyncEvent::Progress(progress));
+            }
+        });
+
+        let collection = match fetched {
+            Ok(collection) => collection,
+            Err(error) => {
+                let message = error.to_string();
+                let kept_previous = fail_layer(db, def, &message);
+                emit(
+                    tx,
+                    SyncEvent::LayerFailed {
+                        layer_id: def.id.to_string(),
+                        message,
+                        kept_previous,
+                    },
+                );
+                summary.failed += 1;
+                continue;
+            }
+        };
+
+        if let Err(message) = validate_collection(&collection) {
+            let kept_previous = fail_layer(db, def, &message);
+            emit(
+                tx,
+                SyncEvent::LayerFailed {
+                    layer_id: def.id.to_string(),
+                    message,
+                    kept_previous,
+                },
+            );
+            summary.failed += 1;
+            continue;
+        }
+
+        dpa.remember(def.id, &collection);
+        let records = records_for(def, &collection, &dpa);
+        if records.len() != collection.features.len() {
+            let message = format!(
+                "solo se pudieron convertir {} de {} registros",
+                records.len(),
+                collection.features.len()
+            );
+            let kept_previous = fail_layer(db, def, &message);
+            emit(
+                tx,
+                SyncEvent::LayerFailed {
+                    layer_id: def.id.to_string(),
+                    message,
+                    kept_previous,
+                },
+            );
+            summary.failed += 1;
+            continue;
+        }
+
+        let raw = match serde_json::to_vec(&collection) {
+            Ok(raw) => raw,
+            Err(error) => {
+                let message = format!("serializando GeoJSON: {error}");
+                let kept_previous = fail_layer(db, def, &message);
+                emit(
+                    tx,
+                    SyncEvent::LayerFailed {
+                        layer_id: def.id.to_string(),
+                        message,
+                        kept_previous,
+                    },
+                );
+                summary.failed += 1;
+                continue;
+            }
+        };
+        let version_id = content_version(&raw);
+        let data_file = match store.prepare_file(def.id, &version_id, &raw) {
+            Ok(file) => file,
+            Err(error) => {
+                let message = format!("preparando archivo: {error}");
+                let kept_previous = fail_layer(db, def, &message);
+                emit(
+                    tx,
+                    SyncEvent::LayerFailed {
+                        layer_id: def.id.to_string(),
+                        message,
+                        kept_previous,
+                    },
+                );
+                summary.failed += 1;
+                continue;
+            }
+        };
+
+        let previous = db.layer_sync(def.id).ok().flatten();
+
+        emit(
+            tx,
+            SyncEvent::Progress(AnmProgress {
+                layer_id: def.id.to_string(),
+                phase: Phase::Saving,
+                fetched: records.len(),
+                total: records.len(),
+                message: None,
+            }),
+        );
+
+        let now = now_iso();
+        let state = LayerSyncState {
+            layer_id: def.id.to_string(),
+            source: BASE_URL.to_string(),
+            availability: LayerAvailability::Available,
+            version_id: Some(version_id),
+            data_file: Some(data_file.clone()),
+            features: records.len() as u64,
+            bytes: raw.len() as u64,
+            last_attempt_at: Some(now.clone()),
+            last_success_at: Some(now),
+            last_error: None,
+        };
+        match db.publish_layer(def.id, &records, &state) {
+            Ok(count) => {
+                if let Some(old) = previous
+                    .as_ref()
+                    .and_then(|state| state.data_file.as_deref())
+                {
+                    if old != data_file {
+                        store.remove_version_file(old);
+                    }
+                }
+                summary.updated += 1;
+                summary.total_features += count as u64;
+                emit(
+                    tx,
+                    SyncEvent::LayerDone {
+                        layer_id: def.id.to_string(),
+                        features: count as u64,
+                        bytes: raw.len() as u64,
+                    },
+                );
+            }
+            Err(error) => {
+                if previous
+                    .as_ref()
+                    .and_then(|state| state.data_file.as_deref())
+                    != Some(data_file.as_str())
+                {
+                    store.remove_version_file(&data_file);
+                }
+                let message = format!("guardando en SQLite: {error}");
+                let kept_previous = fail_layer(db, def, &message);
+                emit(
+                    tx,
+                    SyncEvent::LayerFailed {
+                        layer_id: def.id.to_string(),
+                        message,
+                        kept_previous,
+                    },
+                );
+                summary.failed += 1;
+            }
+        }
+    }
+
+    emit(
+        tx,
+        SyncEvent::Finished {
+            total_features: summary.total_features,
+            took_ms: started.elapsed().as_millis() as u64,
+        },
+    );
+    summary
 }
 
 pub fn spawn_sync(
@@ -122,17 +732,18 @@ pub fn spawn_sync(
     tx: Sender<SyncEvent>,
 ) {
     std::thread::spawn(move || {
-        let started = Instant::now();
-        let mut total_features = 0u64;
-
         let mut db = match Db::open(&db_path) {
             Ok(db) => db,
             Err(error) => {
                 let _ = tx.send(SyncEvent::LayerFailed {
                     layer_id: String::new(),
                     message: format!("No se pudo abrir la base de datos: {error}"),
+                    kept_previous: false,
                 });
-                let _ = tx.send(SyncEvent::Finished { total_features: 0, took_ms: 0 });
+                let _ = tx.send(SyncEvent::Finished {
+                    total_features: 0,
+                    took_ms: 0,
+                });
                 return;
             }
         };
@@ -142,124 +753,16 @@ pub fn spawn_sync(
                 let _ = tx.send(SyncEvent::LayerFailed {
                     layer_id: String::new(),
                     message: format!("No se pudo crear el cliente ANM: {error}"),
+                    kept_previous: false,
                 });
-                let _ = tx.send(SyncEvent::Finished { total_features: 0, took_ms: 0 });
+                let _ = tx.send(SyncEvent::Finished {
+                    total_features: 0,
+                    took_ms: 0,
+                });
                 return;
             }
         };
-
-        let mut dpa = DpaNames::default();
-        for id in ["departamento", "municipio"] {
-            if let Some(collection) = store.load_geojson(id) {
-                dpa.remember(id, &collection);
-            }
-        }
-
-        let mut status = store.read_status();
-
-        for layer_id in layer_ids {
-            let Some(def) = layer_def(&layer_id) else {
-                let _ = tx.send(SyncEvent::LayerFailed {
-                    layer_id,
-                    message: "Capa desconocida".into(),
-                });
-                continue;
-            };
-
-            let _ = tx.send(SyncEvent::Progress(AnmProgress {
-                layer_id: def.id.to_string(),
-                phase: Phase::Start,
-                fetched: 0,
-                total: 0,
-                message: None,
-            }));
-
-            let mut last_emit = Instant::now() - std::time::Duration::from_secs(1);
-            let fetched = client.fetch_layer(def, |progress| {
-                if last_emit.elapsed().as_millis() >= 250 || progress.fetched == progress.total {
-                    last_emit = Instant::now();
-                    let _ = tx.send(SyncEvent::Progress(progress));
-                }
-            });
-
-            let collection = match fetched {
-                Ok(collection) => collection,
-                Err(error) => {
-                    let _ = tx.send(SyncEvent::LayerFailed {
-                        layer_id: def.id.to_string(),
-                        message: error.to_string(),
-                    });
-                    continue;
-                }
-            };
-
-            if collection.features.is_empty() {
-                let _ = tx.send(SyncEvent::LayerFailed {
-                    layer_id: def.id.to_string(),
-                    message: "La ANM no devolvió registros".into(),
-                });
-                continue;
-            }
-
-            let count = collection.features.len();
-            let _ = tx.send(SyncEvent::Progress(AnmProgress {
-                layer_id: def.id.to_string(),
-                phase: Phase::Saving,
-                fetched: count,
-                total: count,
-                message: None,
-            }));
-
-            let raw = match serde_json::to_vec(&collection) {
-                Ok(raw) => raw,
-                Err(error) => {
-                    let _ = tx.send(SyncEvent::LayerFailed {
-                        layer_id: def.id.to_string(),
-                        message: format!("serializando GeoJSON: {error}"),
-                    });
-                    continue;
-                }
-            };
-            if let Err(error) = store.write_geojson(def.id, &raw) {
-                let _ = tx.send(SyncEvent::LayerFailed {
-                    layer_id: def.id.to_string(),
-                    message: format!("guardando GeoJSON: {error}"),
-                });
-                continue;
-            }
-
-            dpa.remember(def.id, &collection);
-            let records = records_for(def, &collection, &dpa);
-            if let Err(error) = db.replace_layer(def.id, &records) {
-                let _ = tx.send(SyncEvent::LayerFailed {
-                    layer_id: def.id.to_string(),
-                    message: format!("guardando en SQLite: {error}"),
-                });
-                continue;
-            }
-
-            status.layers.insert(
-                def.id.to_string(),
-                StatusEntry {
-                    features: records.len() as u64,
-                    bytes: raw.len() as u64,
-                    synced_at: sigm_core::time::now_iso(),
-                },
-            );
-            let _ = store.write_status(&status);
-            total_features += records.len() as u64;
-
-            let _ = tx.send(SyncEvent::LayerDone {
-                layer_id: def.id.to_string(),
-                features: records.len() as u64,
-                bytes: raw.len() as u64,
-            });
-        }
-
-        let _ = tx.send(SyncEvent::Finished {
-            total_features,
-            took_ms: started.elapsed().as_millis() as u64,
-        });
+        run_sync(&mut db, &store, &client, &layer_ids, Some(&tx));
     });
 }
 
@@ -267,7 +770,8 @@ pub fn records_for(
     def: &AnmLayerDef,
     collection: &GeoCollection,
     dpa: &DpaNames,
-) -> Vec<FeatureRecord> {    collection
+) -> Vec<FeatureRecord> {
+    collection
         .features
         .iter()
         .filter_map(|feature| {
@@ -294,6 +798,446 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    use sigm_core::geodesy::Bbox;
+    use sigm_core::time::now_iso;
+    use sigm_sources::anm::GeoFeature;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("sigm-sync-test-{}-{n}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn sample_collection(name: &str) -> GeoCollection {
+        GeoCollection {
+            kind: "FeatureCollection".into(),
+            features: vec![GeoFeature {
+                id: Some(Value::from(1)),
+                geometry: Some(serde_json::json!({
+                    "type": "Polygon",
+                    "coordinates": [[[-74.05, 4.55], [-73.95, 4.55], [-73.95, 4.65], [-74.05, 4.65], [-74.05, 4.55]]]
+                })),
+                properties: Some(
+                    serde_json::json!({ "NOMBRE": name, "COD_DPTO": "11", "COD_MPIO": "11001" })
+                        .as_object()
+                        .expect("objeto")
+                        .clone(),
+                ),
+            }],
+        }
+    }
+
+    fn raw_collection(name: &str) -> Vec<u8> {
+        serde_json::to_vec(&sample_collection(name)).expect("json")
+    }
+
+    #[test]
+    fn prepare_file_publishes_immutable_version_and_recover_cleans_partials() {
+        let dir = temp_dir("store");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let version = content_version(&raw);
+        assert_eq!(version, content_version(&raw));
+        assert_ne!(version, content_version(b"otra cosa"));
+        let file = store
+            .prepare_file("departamento", &version, &raw)
+            .expect("prepare");
+        assert_eq!(file, format!("departamento.{version}.geojson"));
+        let state = LayerSyncState {
+            layer_id: "departamento".into(),
+            source: "fuente".into(),
+            availability: LayerAvailability::Available,
+            version_id: Some(version.clone()),
+            data_file: Some(file.clone()),
+            features: 1,
+            bytes: raw.len() as u64,
+            last_attempt_at: Some(now_iso()),
+            last_success_at: Some(now_iso()),
+            last_error: None,
+        };
+        db.save_layer_sync(&state).expect("state");
+        fs::write(dir.join("data/anm/staging/huerfano.tmp"), b"parcial").expect("tmp");
+        fs::write(dir.join("data/anm/layers/huerfano.geojson"), b"{}").expect("huerfano");
+        let report = store.recover(&db).expect("recover");
+        assert_eq!(report.staging_removed, 1);
+        assert_eq!(report.orphans_removed, 1);
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        assert!(!dir.join("data/anm/staging/huerfano.tmp").exists());
+        assert_eq!(
+            store
+                .load_geojson(&db, "departamento")
+                .expect("load")
+                .features
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_status_and_geojson_once() {
+        let dir = temp_dir("legacy");
+        let mut db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        fs::write(dir.join("data/anm/departamento.geojson"), &raw).expect("legacy geojson");
+        fs::write(
+            dir.join("data/anm/status.json"),
+            r#"{"layers":{"departamento":{"features":1,"bytes":300,"synced_at":"2026-12-01T00:00:00Z"}}}"#,
+        )
+        .expect("legacy status");
+        let record = FeatureRecord::new(
+            "departamento",
+            serde_json::json!({"nombre":"Antioquia"}),
+            serde_json::json!({"type":"Point","coordinates":[-75.5,6.2]}),
+            Bbox::new(-75.6, 6.1, -75.4, 6.3),
+        );
+        db.replace_layer("departamento", &[record])
+            .expect("features");
+        let report = store.recover(&db).expect("recover");
+        assert_eq!(report.migrated_legacy, 1);
+        let state = db
+            .layer_sync("departamento")
+            .expect("state")
+            .expect("existe");
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert_eq!(
+            state.last_success_at.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(state.features, 1);
+        let file = state.data_file.expect("file");
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        let report = store.recover(&db).expect("recover idempotente");
+        assert_eq!(report.migrated_legacy, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn statuses_expose_availability_age_and_last_error() {
+        let dir = temp_dir("status");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let initial = store.statuses(&db);
+        assert_eq!(initial.len(), ANM_LAYERS.len());
+        assert!(
+            initial
+                .iter()
+                .all(|s| !s.synced && s.availability == LayerAvailability::Never)
+        );
+        let state = LayerSyncState {
+            layer_id: "departamento".into(),
+            source: "fuente".into(),
+            availability: LayerAvailability::Available,
+            version_id: Some("v1".into()),
+            data_file: Some("departamento.v1.geojson".into()),
+            features: 1,
+            bytes: 100,
+            last_attempt_at: Some("2026-12-26T10:00:00Z".into()),
+            last_success_at: Some("2026-12-26T10:00:00Z".into()),
+            last_error: None,
+        };
+        db.save_layer_sync(&state).expect("state");
+        db.record_layer_failure("departamento", "fuente", "2026-12-26T11:00:00Z", "HTTP 500")
+            .expect("fail");
+        let statuses = store.statuses(&db);
+        let dep = statuses
+            .iter()
+            .find(|s| s.id == "departamento")
+            .expect("departamento");
+        assert!(dep.synced);
+        assert_eq!(dep.availability, LayerAvailability::Available);
+        assert_eq!(dep.version_id.as_deref(), Some("v1"));
+        assert_eq!(dep.last_error.as_deref(), Some("HTTP 500"));
+        assert!(dep.age_seconds.is_some());
+        assert_eq!(freshness_label(Some(0)), "hace menos de 1 min");
+        assert_eq!(freshness_label(Some(120)), "hace 2 min");
+        assert_eq!(freshness_label(Some(7200)), "hace 2 h");
+        assert_eq!(freshness_label(Some(172_800)), "hace 2 días");
+        assert_eq!(freshness_label(None), "sin fecha");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct FakeSource {
+        responses: BTreeMap<String, Result<GeoCollection, String>>,
+    }
+
+    impl LayerSource for FakeSource {
+        fn fetch(
+            &self,
+            def: &AnmLayerDef,
+            _progress: &mut dyn FnMut(AnmProgress),
+        ) -> Result<GeoCollection, AnmError> {
+            match self.responses.get(def.id) {
+                Some(Ok(collection)) => Ok(collection.clone()),
+                Some(Err(message)) => Err(AnmError::Http(message.clone())),
+                None => Err(AnmError::Http("sin respuesta simulada".into())),
+            }
+        }
+    }
+
+    fn valid_polygon(name: &str, offset: f64) -> Value {
+        let _ = name;
+        serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05 + offset, 4.55], [-73.95 + offset, 4.55],
+                [-73.95 + offset, 4.65], [-74.05 + offset, 4.65],
+                [-74.05 + offset, 4.55]
+            ]]
+        })
+    }
+
+    fn named_collection(name: &str, offset: f64) -> GeoCollection {
+        GeoCollection {
+            kind: "FeatureCollection".into(),
+            features: vec![GeoFeature {
+                id: Some(Value::from(1)),
+                geometry: Some(valid_polygon(name, offset)),
+                properties: Some(
+                    serde_json::json!({ "NOMBRE": name })
+                        .as_object()
+                        .expect("obj")
+                        .clone(),
+                ),
+            }],
+        }
+    }
+
+    #[test]
+    fn sync_success_publishes_versioned_file_and_state() {
+        let dir = temp_dir("sync-ok");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let source = FakeSource {
+            responses: BTreeMap::from([(
+                "departamento".to_string(),
+                Ok(named_collection("Antioquia", 0.0)),
+            )]),
+        };
+        let (tx, rx) = channel();
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &source,
+            &["departamento".into()],
+            Some(&tx),
+        );
+        assert_eq!(
+            summary,
+            SyncSummary {
+                updated: 1,
+                failed: 0,
+                total_features: 1
+            }
+        );
+        let state = db
+            .layer_sync("departamento")
+            .expect("state")
+            .expect("existe");
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert_eq!(state.features, 1);
+        assert!(state.version_id.is_some());
+        let file = state.data_file.expect("file");
+        assert!(dir.join("data/anm/layers").join(file).exists());
+        assert_eq!(db.layer_count("departamento").expect("count"), 1);
+        let events: Vec<SyncEvent> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SyncEvent::LayerDone { .. }))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SyncEvent::Finished {
+                total_features: 1,
+                ..
+            }
+        )));
+        let status = store
+            .statuses(&db)
+            .into_iter()
+            .find(|s| s.id == "departamento")
+            .expect("status");
+        assert!(status.synced);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_failure_keeps_last_valid_version() {
+        let dir = temp_dir("sync-fail");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_source = FakeSource {
+            responses: BTreeMap::from([(
+                "departamento".to_string(),
+                Ok(named_collection("Antioquia", 0.0)),
+            )]),
+        };
+        run_sync(&mut db, &store, &ok_source, &["departamento".into()], None);
+        let before = db
+            .layer_sync("departamento")
+            .expect("state")
+            .expect("existe");
+        let fail_source = FakeSource {
+            responses: BTreeMap::from([("departamento".to_string(), Err("HTTP 500".into()))]),
+        };
+        let (tx, rx) = channel();
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &fail_source,
+            &["departamento".into()],
+            Some(&tx),
+        );
+        assert_eq!(
+            summary,
+            SyncSummary {
+                updated: 0,
+                failed: 1,
+                total_features: 0
+            }
+        );
+        let after = db
+            .layer_sync("departamento")
+            .expect("state")
+            .expect("existe");
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert_eq!(after.data_file, before.data_file);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("HTTP 500")
+        );
+        assert_ne!(after.last_attempt_at, before.last_attempt_at);
+        assert_eq!(db.layer_count("departamento").expect("count"), 1);
+        assert!(
+            dir.join("data/anm/layers")
+                .join(before.data_file.as_ref().expect("file"))
+                .exists()
+        );
+        let events: Vec<SyncEvent> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SyncEvent::LayerFailed {
+                kept_previous: true,
+                ..
+            }
+        )));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_persistence_failure_rolls_back_and_keeps_previous() {
+        let dir = temp_dir("sync-persist");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let first = FakeSource {
+            responses: BTreeMap::from([(
+                "departamento".to_string(),
+                Ok(named_collection("Antioquia", 0.0)),
+            )]),
+        };
+        run_sync(&mut db, &store, &first, &["departamento".into()], None);
+        let before = db
+            .layer_sync("departamento")
+            .expect("state")
+            .expect("existe");
+        db.execute_batch(
+            "CREATE TRIGGER bloquea_departamento BEFORE INSERT ON features \
+             WHEN NEW.layer_id = 'departamento' BEGIN SELECT RAISE(ABORT, 'disco lleno'); END;",
+        )
+        .expect("trigger");
+        let second = FakeSource {
+            responses: BTreeMap::from([(
+                "departamento".to_string(),
+                Ok(named_collection("Nuevo", 0.2)),
+            )]),
+        };
+        let summary = run_sync(&mut db, &store, &second, &["departamento".into()], None);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(db.layer_count("departamento").expect("count"), 1);
+        let hits = db.search("Antioquia", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert!(db.search("Nuevo", 10).expect("search").is_empty());
+        let after = db
+            .layer_sync("departamento")
+            .expect("state")
+            .expect("existe");
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disco lleno")
+        );
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert!(
+            dir.join("data/anm/layers")
+                .join(before.data_file.as_ref().expect("file"))
+                .exists()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_partial_layers_and_invalid_schema() {
+        let dir = temp_dir("sync-partial");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let mut bad_schema = named_collection("Rara", 0.0);
+        bad_schema.kind = "Feature".into();
+        let source = FakeSource {
+            responses: BTreeMap::from([
+                (
+                    "departamento".to_string(),
+                    Ok(named_collection("Antioquia", 0.0)),
+                ),
+                ("municipio".to_string(), Err("HTTP 500".into())),
+                ("vereda".to_string(), Ok(bad_schema)),
+            ]),
+        };
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &source,
+            &["departamento".into(), "municipio".into(), "vereda".into()],
+            None,
+        );
+        assert_eq!(summary.updated, 1);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(db.layer_count("departamento").expect("count"), 1);
+        assert_eq!(
+            db.layer_sync("municipio")
+                .expect("state")
+                .expect("row")
+                .availability,
+            LayerAvailability::Unavailable
+        );
+        assert_eq!(
+            db.layer_sync("vereda")
+                .expect("state")
+                .expect("row")
+                .availability,
+            LayerAvailability::Unavailable
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "live ANM API"]
     fn sync_departments_into_temp_db() {
@@ -315,7 +1259,11 @@ mod tests {
 
         let mut finished = None;
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(180)) {
-            if let SyncEvent::Finished { total_features, took_ms } = event {
+            if let SyncEvent::Finished {
+                total_features,
+                took_ms,
+            } = event
+            {
                 finished = Some((total_features, took_ms));
                 break;
             }
@@ -342,11 +1290,9 @@ mod tests {
     #[ignore = "requiere SIGM_DATA_DIR sembrado"]
     fn loads_seeded_departments() {
         use sigm_core::geodesy::Bbox;
-        let dir = PathBuf::from(
-            std::env::var_os("SIGM_DATA_DIR").expect("define SIGM_DATA_DIR"),
-        );
+        let dir = PathBuf::from(std::env::var_os("SIGM_DATA_DIR").expect("define SIGM_DATA_DIR"));
         let db = Db::open(dir.join("sigm.sqlite")).expect("db");
-        let bbox = Bbox::new(-79.0, -4.0, -67.0, 13.0);
+        let bbox = Bbox::new(-79.0, -4.0, 67.0, 13.0);
         let records = db.features_in_bbox(bbox, 1000).expect("query");
         assert!(records.len() >= 30, "records={}", records.len());
         let parsed = records
@@ -354,6 +1300,9 @@ mod tests {
             .filter(|record| crate::features::parse(record, eframe::egui::Color32::RED).is_some())
             .count();
         assert_eq!(parsed, records.len(), "todos los registros deben parsear");
-        println!("departamentos cargados={} parseados={parsed}", records.len());
+        println!(
+            "departamentos cargados={} parseados={parsed}",
+            records.len()
+        );
     }
 }

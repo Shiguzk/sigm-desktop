@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sigm_core::geodesy::Bbox;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const APP_DIR_NAME: &str = "co.sigm.desktop";
 
 #[derive(Debug, thiserror::Error)]
@@ -35,7 +35,13 @@ impl FeatureRecord {
         geom: serde_json::Value,
         bbox: Bbox,
     ) -> Self {
-        Self { id: 0, layer_id: layer_id.into(), props, geom, bbox }
+        Self {
+            id: 0,
+            layer_id: layer_id.into(),
+            props,
+            geom,
+            bbox,
+        }
     }
 }
 
@@ -52,6 +58,47 @@ pub struct ProjectRow {
     pub id: String,
     pub name: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerAvailability {
+    #[default]
+    Never,
+    Available,
+    Unavailable,
+}
+
+impl LayerAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LayerAvailability::Never => "never",
+            LayerAvailability::Available => "available",
+            LayerAvailability::Unavailable => "unavailable",
+        }
+    }
+
+    fn from_db(raw: &str) -> Self {
+        match raw {
+            "available" => LayerAvailability::Available,
+            "unavailable" => LayerAvailability::Unavailable,
+            _ => LayerAvailability::Never,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerSyncState {
+    pub layer_id: String,
+    pub source: String,
+    pub availability: LayerAvailability,
+    pub version_id: Option<String>,
+    pub data_file: Option<String>,
+    pub features: u64,
+    pub bytes: u64,
+    pub last_attempt_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -86,12 +133,16 @@ impl Db {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
-        Ok(Self { conn, path: PathBuf::from(":memory:") })
+        Ok(Self {
+            conn,
+            path: PathBuf::from(":memory:"),
+        })
     }
 
     pub fn info(&self) -> Result<DbInfo> {
-        let feature_count: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM features", [], |r| r.get(0))?;
+        let feature_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM features", [], |r| r.get(0))?;
         let size_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok(DbInfo {
             path: self.path.display().to_string(),
@@ -102,8 +153,9 @@ impl Db {
     }
 
     pub fn feature_count(&self) -> Result<u64> {
-        let count: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM features", [], |r| r.get(0))?;
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM features", [], |r| r.get(0))?;
         Ok(count.max(0) as u64)
     }
 
@@ -118,50 +170,99 @@ impl Db {
 
     pub fn replace_layer(&mut self, layer_id: &str, features: &[FeatureRecord]) -> Result<usize> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM features_fts WHERE id IN (SELECT id FROM features WHERE layer_id = ?1)",
-            [layer_id],
-        )?;
-        tx.execute(
-            "DELETE FROM features_rtree WHERE id IN (SELECT id FROM features WHERE layer_id = ?1)",
-            [layer_id],
-        )?;
-        tx.execute("DELETE FROM features WHERE layer_id = ?1", [layer_id])?;
-        {
-            let mut insert = tx.prepare(
-                "INSERT INTO features (layer_id, props, geom, min_lng, min_lat, max_lng, max_lat) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            let mut insert_rtree =
-                tx.prepare("INSERT INTO features_rtree (id, min_lng, max_lng, min_lat, max_lat) \
-                            VALUES (?1, ?2, ?3, ?4, ?5)")?;
-            let mut insert_fts =
-                tx.prepare("INSERT INTO features_fts (id, layer_id, text) VALUES (?1, ?2, ?3)")?;
-            for feature in features {
-                let props = serde_json::to_string(&feature.props)?;
-                let geom = serde_json::to_string(&feature.geom)?;
-                insert.execute(params![
-                    layer_id,
-                    props,
-                    geom,
-                    feature.bbox.min_lng,
-                    feature.bbox.min_lat,
-                    feature.bbox.max_lng,
-                    feature.bbox.max_lat
-                ])?;
-                let id = tx.last_insert_rowid();
-                insert_rtree.execute(params![
-                    id,
-                    feature.bbox.min_lng,
-                    feature.bbox.max_lng,
-                    feature.bbox.min_lat,
-                    feature.bbox.max_lat
-                ])?;
-                insert_fts.execute(params![id, layer_id, props_text(&feature.props)])?;
-            }
-        }
+        let count = write_features(&tx, layer_id, features)?;
         tx.commit()?;
-        Ok(features.len())
+        Ok(count)
+    }
+
+    pub fn execute_batch(&self, sql: &str) -> Result<()> {
+        self.conn.execute_batch(sql)?;
+        Ok(())
+    }
+
+    pub fn save_layer_sync(&self, state: &LayerSyncState) -> Result<()> {
+        upsert_layer_sync(
+            &self.conn,
+            &state.layer_id,
+            &state.source,
+            state.availability,
+            state.version_id.as_deref(),
+            state.data_file.as_deref(),
+            state.features,
+            state.bytes,
+            state.last_attempt_at.as_deref(),
+            state.last_success_at.as_deref(),
+            state.last_error.as_deref(),
+        )
+    }
+
+    pub fn publish_layer(
+        &mut self,
+        layer_id: &str,
+        features: &[FeatureRecord],
+        state: &LayerSyncState,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let count = write_features(&tx, layer_id, features)?;
+        upsert_layer_sync(
+            &tx,
+            layer_id,
+            &state.source,
+            state.availability,
+            state.version_id.as_deref(),
+            state.data_file.as_deref(),
+            count as u64,
+            state.bytes,
+            state.last_attempt_at.as_deref(),
+            state.last_success_at.as_deref(),
+            state.last_error.as_deref(),
+        )?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn layer_sync(&self, layer_id: &str) -> Result<Option<LayerSyncState>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT layer_id, source, availability, version_id, data_file, features, bytes, \
+             last_attempt_at, last_success_at, last_error \
+             FROM layer_sync WHERE layer_id = ?1",
+        )?;
+        let mut rows = stmt.query([layer_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(map_state(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn all_layer_sync(&self) -> Result<Vec<LayerSyncState>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT layer_id, source, availability, version_id, data_file, features, bytes, \
+             last_attempt_at, last_success_at, last_error \
+             FROM layer_sync ORDER BY layer_id",
+        )?;
+        let rows = stmt.query_map([], map_state)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
+    }
+
+    pub fn record_layer_failure(
+        &self,
+        layer_id: &str,
+        source: &str,
+        attempted_at: &str,
+        error: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO layer_sync (layer_id, source, availability, features, bytes, last_attempt_at, last_error) \
+             VALUES (?1, ?2, 'unavailable', 0, 0, ?3, ?4) \
+             ON CONFLICT(layer_id) DO UPDATE SET \
+                 source = excluded.source, \
+                 last_attempt_at = excluded.last_attempt_at, \
+                 last_error = excluded.last_error, \
+                 availability = CASE WHEN layer_sync.last_success_at IS NOT NULL THEN 'available' ELSE 'unavailable' END",
+            params![layer_id, source, attempted_at, error],
+        )?;
+        Ok(())
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FeatureRecord>> {
@@ -184,7 +285,8 @@ impl Db {
                  WHERE features_fts MATCH ?1 AND f.layer_id = ?2 ORDER BY rank LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![match_query, layer, limit as i64], row_to_feature)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(DbError::from)
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT f.id, f.layer_id, f.props, f.geom, f.min_lng, f.min_lat, f.max_lng, f.max_lat \
@@ -192,7 +294,8 @@ impl Db {
                  WHERE features_fts MATCH ?1 ORDER BY rank LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![match_query, limit as i64], row_to_feature)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(DbError::from)
         }
     }
 
@@ -217,10 +320,17 @@ impl Db {
              LIMIT ?5",
         )?;
         let rows = stmt.query_map(
-            params![bbox.min_lng, bbox.min_lat, bbox.max_lng, bbox.max_lat, limit as i64],
+            params![
+                bbox.min_lng,
+                bbox.min_lat,
+                bbox.max_lng,
+                bbox.max_lat,
+                limit as i64
+            ],
             row_to_feature,
         )?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn features_in_bbox_layers(
@@ -255,11 +365,14 @@ impl Db {
         }
         param_values.push((limit as i64).into());
         let rows = stmt.query_map(rusqlite::params_from_iter(param_values), row_to_feature)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn get_pref(&self, key: &str) -> Result<Option<String>> {
-        let mut stmt = self.conn.prepare("SELECT value FROM prefs WHERE key = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM prefs WHERE key = ?1")?;
         let mut rows = stmt.query([key])?;
         match rows.next()? {
             Some(row) => Ok(Some(row.get(0)?)),
@@ -287,9 +400,9 @@ impl Db {
     }
 
     pub fn list_projects(&self) -> Result<Vec<ProjectRow>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, updated_at FROM projects ORDER BY updated_at DESC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, updated_at FROM projects ORDER BY updated_at DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok(ProjectRow {
                 id: row.get(0)?,
@@ -297,11 +410,14 @@ impl Db {
                 updated_at: row.get(2)?,
             })
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(DbError::from)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
     }
 
     pub fn load_project(&self, id: &str) -> Result<Option<String>> {
-        let mut stmt = self.conn.prepare("SELECT scene FROM projects WHERE id = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT scene FROM projects WHERE id = ?1")?;
         let mut rows = stmt.query([id])?;
         match rows.next()? {
             Some(row) => Ok(Some(row.get(0)?)),
@@ -310,8 +426,124 @@ impl Db {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM projects WHERE id = ?1", [id])? > 0)
+        Ok(self
+            .conn
+            .execute("DELETE FROM projects WHERE id = ?1", [id])?
+            > 0)
     }
+}
+
+fn write_features(
+    tx: &rusqlite::Transaction<'_>,
+    layer_id: &str,
+    features: &[FeatureRecord],
+) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM features_fts WHERE id IN (SELECT id FROM features WHERE layer_id = ?1)",
+        [layer_id],
+    )?;
+    tx.execute(
+        "DELETE FROM features_rtree WHERE id IN (SELECT id FROM features WHERE layer_id = ?1)",
+        [layer_id],
+    )?;
+    tx.execute("DELETE FROM features WHERE layer_id = ?1", [layer_id])?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO features (layer_id, props, geom, min_lng, min_lat, max_lng, max_lat) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut insert_rtree = tx.prepare(
+            "INSERT INTO features_rtree (id, min_lng, max_lng, min_lat, max_lat) \
+                        VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut insert_fts =
+            tx.prepare("INSERT INTO features_fts (id, layer_id, text) VALUES (?1, ?2, ?3)")?;
+        for feature in features {
+            let props = serde_json::to_string(&feature.props)?;
+            let geom = serde_json::to_string(&feature.geom)?;
+            insert.execute(params![
+                layer_id,
+                props,
+                geom,
+                feature.bbox.min_lng,
+                feature.bbox.min_lat,
+                feature.bbox.max_lng,
+                feature.bbox.max_lat
+            ])?;
+            let id = tx.last_insert_rowid();
+            insert_rtree.execute(params![
+                id,
+                feature.bbox.min_lng,
+                feature.bbox.max_lng,
+                feature.bbox.min_lat,
+                feature.bbox.max_lat
+            ])?;
+            insert_fts.execute(params![id, layer_id, props_text(&feature.props)])?;
+        }
+    }
+    Ok(features.len())
+}
+
+#[expect(clippy::too_many_arguments, reason = "columnas de la fila layer_sync")]
+fn upsert_layer_sync(
+    conn: &rusqlite::Connection,
+    layer_id: &str,
+    source: &str,
+    availability: LayerAvailability,
+    version_id: Option<&str>,
+    data_file: Option<&str>,
+    features: u64,
+    bytes: u64,
+    last_attempt_at: Option<&str>,
+    last_success_at: Option<&str>,
+    last_error: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO layer_sync (layer_id, source, availability, version_id, data_file, features, bytes, \
+         last_attempt_at, last_success_at, last_error) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(layer_id) DO UPDATE SET \
+             source = excluded.source, \
+             availability = excluded.availability, \
+             version_id = excluded.version_id, \
+             data_file = excluded.data_file, \
+             features = excluded.features, \
+             bytes = excluded.bytes, \
+             last_attempt_at = excluded.last_attempt_at, \
+             last_success_at = excluded.last_success_at, \
+             last_error = excluded.last_error",
+        params![
+            layer_id,
+            source,
+            availability.as_str(),
+            version_id,
+            data_file,
+            features as i64,
+            bytes as i64,
+            last_attempt_at,
+            last_success_at,
+            last_error
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<LayerSyncState> {
+    let availability: String = row.get(2)?;
+    let features: i64 = row.get(5)?;
+    let bytes: i64 = row.get(6)?;
+    Ok(LayerSyncState {
+        layer_id: row.get(0)?,
+        source: row.get(1)?,
+        availability: LayerAvailability::from_db(&availability),
+        version_id: row.get(3)?,
+        data_file: row.get(4)?,
+        features: features.max(0) as u64,
+        bytes: bytes.max(0) as u64,
+        last_attempt_at: row.get(7)?,
+        last_success_at: row.get(8)?,
+        last_error: row.get(9)?,
+    })
 }
 
 fn row_to_feature(row: &rusqlite::Row<'_>) -> rusqlite::Result<FeatureRecord> {
@@ -367,7 +599,11 @@ fn fts_query(query: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{t}\"*"))
         .collect();
-    if terms.is_empty() { None } else { Some(terms.join(" ")) }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
 }
 
 pub const SCHEMA_SQL: &str = r#"
@@ -414,6 +650,19 @@ CREATE TABLE IF NOT EXISTS projects (
     scene      TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS layer_sync (
+    layer_id        TEXT PRIMARY KEY,
+    source          TEXT NOT NULL,
+    availability    TEXT NOT NULL DEFAULT 'never',
+    version_id      TEXT,
+    data_file       TEXT,
+    features        INTEGER NOT NULL DEFAULT 0,
+    bytes           INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TEXT,
+    last_success_at TEXT,
+    last_error      TEXT
+);
 "#;
 
 #[cfg(test)]
@@ -430,10 +679,114 @@ mod tests {
         )
     }
 
+    fn state(layer: &str, version: &str, features: u64) -> LayerSyncState {
+        LayerSyncState {
+            layer_id: layer.to_string(),
+            source: "https://annamineria.anm.gov.co/annageo/rest/services".to_string(),
+            availability: LayerAvailability::Available,
+            version_id: Some(version.to_string()),
+            data_file: Some(format!("{layer}.{version}.geojson")),
+            features,
+            bytes: 128,
+            last_attempt_at: Some("2026-12-26T10:00:00Z".to_string()),
+            last_success_at: Some("2026-12-26T10:00:00Z".to_string()),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn publish_layer_updates_features_and_state_atomically() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let features = [
+            feature("titulos", "A", -74.1, 4.6),
+            feature("titulos", "B", -74.2, 4.7),
+        ];
+        let count = db.publish_layer("titulos", &features, &state("titulos", "v1", 2))?;
+        assert_eq!(count, 2);
+        assert_eq!(db.layer_count("titulos")?, 2);
+        let saved = db.layer_sync("titulos")?.expect("estado");
+        assert_eq!(saved.availability, LayerAvailability::Available);
+        assert_eq!(saved.version_id.as_deref(), Some("v1"));
+        assert_eq!(db.all_layer_sync()?.len(), 1);
+        db.publish_layer("titulos", &features[..1], &state("titulos", "v2", 1))?;
+        assert_eq!(db.layer_count("titulos")?, 1);
+        assert_eq!(
+            db.layer_sync("titulos")?.unwrap().version_id.as_deref(),
+            Some("v2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn record_layer_failure_preserves_last_valid_version() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let features = [feature("titulos", "A", -74.1, 4.6)];
+        db.publish_layer("titulos", &features, &state("titulos", "v1", 1))?;
+        db.record_layer_failure(
+            "titulos",
+            "https://annamineria.anm.gov.co/annageo/rest/services",
+            "2026-12-26T11:00:00Z",
+            "HTTP 500",
+        )?;
+        assert_eq!(db.layer_count("titulos")?, 1);
+        let saved = db.layer_sync("titulos")?.expect("estado");
+        assert_eq!(saved.availability, LayerAvailability::Available);
+        assert_eq!(saved.version_id.as_deref(), Some("v1"));
+        assert_eq!(
+            saved.last_success_at.as_deref(),
+            Some("2026-12-26T10:00:00Z")
+        );
+        assert_eq!(
+            saved.last_attempt_at.as_deref(),
+            Some("2026-12-26T11:00:00Z")
+        );
+        assert_eq!(saved.last_error.as_deref(), Some("HTTP 500"));
+        assert!(saved.last_success_at.is_some());
+
+        db.record_layer_failure("nunca", "fuente", "2026-12-26T11:00:00Z", "timeout")?;
+        let never = db.layer_sync("nunca")?.expect("estado fallo");
+        assert_eq!(never.availability, LayerAvailability::Unavailable);
+        assert!(never.last_success_at.is_none());
+        assert_eq!(never.last_error.as_deref(), Some("timeout"));
+        Ok(())
+    }
+
+    #[test]
+    fn publish_layer_rolls_back_state_on_sqlite_failure() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let old = [feature("titulos", "A", -74.1, 4.6)];
+        db.publish_layer("titulos", &old, &state("titulos", "v1", 1))?;
+        db.execute_batch(
+            "CREATE TRIGGER fail_titulos BEFORE INSERT ON features \
+             WHEN NEW.layer_id = 'titulos' BEGIN SELECT RAISE(ABORT, 'fallo simulado'); END;",
+        )?;
+        let new = [
+            feature("titulos", "B", -74.2, 4.7),
+            feature("titulos", "C", -74.3, 4.8),
+        ];
+        assert!(
+            db.publish_layer("titulos", &new, &state("titulos", "v2", 2))
+                .is_err()
+        );
+        assert_eq!(db.layer_count("titulos")?, 1);
+        let hits = db.search("A", 10)?;
+        assert_eq!(hits.len(), 1);
+        let saved = db.layer_sync("titulos")?.expect("estado");
+        assert_eq!(saved.version_id.as_deref(), Some("v1"));
+        assert_eq!(saved.features, 1);
+        Ok(())
+    }
+
     #[test]
     fn replace_layer_is_idempotent() -> Result<()> {
         let mut db = Db::open_in_memory()?;
-        db.replace_layer("titulos", &[feature("titulos", "A", -74.1, 4.6), feature("titulos", "B", -74.2, 4.7)])?;
+        db.replace_layer(
+            "titulos",
+            &[
+                feature("titulos", "A", -74.1, 4.6),
+                feature("titulos", "B", -74.2, 4.7),
+            ],
+        )?;
         assert_eq!(db.layer_count("titulos")?, 2);
         db.replace_layer("titulos", &[feature("titulos", "C", -74.3, 4.8)])?;
         assert_eq!(db.layer_count("titulos")?, 1);

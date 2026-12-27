@@ -28,13 +28,13 @@ use sigm_core::{
     legal::LEGAL_NOTICE,
     types::{ActiveTool, CoordsFormat, LayerStyle, ToastMessage, ToastTone},
 };
-use sigm_data::{Db, DbInfo, FeatureRecord};
+use sigm_data::{Db, DbInfo, FeatureRecord, LayerAvailability};
 use sigm_map::Viewport;
 use sigm_sources::anm::{ANM_LAYERS, AnmProgress, Phase, layer_def};
-use sigm_sources::arcgis::{WaybackClient, WaybackRelease};
+use sigm_sources::arcgis::{CatalogSource, WaybackClient, WaybackRelease};
 use walkers::{HttpTiles, Map, MapMemory, PmTiles, Position, Tiles, lon_lat};
 
-use anm_sync::{AnmStore, LayerStatus, SyncEvent, spawn_sync};
+use anm_sync::{AnmStore, LayerStatus, SyncEvent, freshness_label, spawn_sync};
 use arcgis_layers::ArcgisState;
 use basemaps::BasemapId;
 use features::{LoadedFeature, hex_color};
@@ -218,6 +218,7 @@ impl SigmApp {
             .expect("base de datos");
         let store = AnmStore::new(&data_dir);
         let _ = store.ensure();
+        let _ = store.recover(&db);
         let layers = store.statuses(&db);
         let db_info = db.info().ok();
 
@@ -1668,9 +1669,18 @@ impl SigmApp {
                         bytes as f64 / 1_000_000.0
                     );
                 }
-                Ok(SyncEvent::LayerFailed { layer_id, message }) => {
+                Ok(SyncEvent::LayerFailed {
+                    layer_id,
+                    message,
+                    kept_previous,
+                }) => {
                     let text = if layer_id.is_empty() {
                         message
+                    } else if kept_previous {
+                        format!(
+                            "{}: {message}. Se conserva la última versión válida.",
+                            layer_name(&layer_id)
+                        )
                     } else {
                         format!("{}: {message}", layer_name(&layer_id))
                     };
@@ -2037,7 +2047,7 @@ impl SigmApp {
         ui.add_space(2.0);
         let mut toggles: Vec<(String, bool)> = Vec::new();
         for status in &self.layers {
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 let mut checked = self.visible_layers.contains(&status.id);
                 if ui.checkbox(&mut checked, "").changed() {
                     toggles.push((status.id.clone(), checked));
@@ -2050,15 +2060,60 @@ impl SigmApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 2.5, color);
-                ui.label(status.name.as_str());
-                with_layout_right(ui, |ui| {
-                    if status.synced {
-                        ui.weak(format!("{}", status.features));
-                    } else {
-                        ui.weak("—");
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(status.name.as_str());
+                        with_layout_right(ui, |ui| {
+                            if status.synced {
+                                ui.weak(format!("{}", status.features));
+                            } else {
+                                ui.weak("—");
+                            }
+                        });
+                    });
+                    let freshness = freshness_label(status.age_seconds);
+                    match status.availability {
+                        LayerAvailability::Available => {
+                            if status.last_error.is_some() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Mostrando última versión válida (caché local, {freshness}); el último intento falló"
+                                    ))
+                                    .color(theme::ACCENT)
+                                    .small(),
+                                );
+                            } else {
+                                ui.weak(
+                                    egui::RichText::new(format!(
+                                        "Copia local · actualizada {freshness}"
+                                    ))
+                                    .small(),
+                                );
+                            }
+                        }
+                        LayerAvailability::Unavailable => {
+                            ui.label(
+                                egui::RichText::new("No disponible · el último intento falló")
+                                    .color(theme::ACCENT)
+                                    .small(),
+                            );
+                        }
+                        LayerAvailability::Never => {
+                            ui.weak(egui::RichText::new("Sin datos locales").small());
+                        }
                     }
                 });
             });
+            let tooltip = format!(
+                "Fuente: {}\nÚltimo intento: {}\nÚltima sincronización exitosa: {}\nVersión de datos: {}\nEstado: {}\nÚltimo error: {}",
+                status.source,
+                status.last_attempt_at.as_deref().unwrap_or("—"),
+                status.last_success_at.as_deref().unwrap_or("—"),
+                status.version_id.as_deref().unwrap_or("—"),
+                status.availability.as_str(),
+                status.last_error.as_deref().unwrap_or("—"),
+            );
+            row.response.on_hover_text(tooltip);
         }
         let mut changed_vis = false;
         for (id, checked) in toggles {
@@ -2189,7 +2244,7 @@ impl SigmApp {
 
         // ArcGIS context layers (grouped, searchable, collapsible)
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Capas SIGM (En línea)").strong());
+            ui.label(egui::RichText::new("Capas SIGM (Contexto)").strong());
             with_layout_right(ui, |ui| {
                 if self.arcgis.loading_catalog {
                     ui.spinner();
@@ -2198,6 +2253,36 @@ impl SigmApp {
                 }
             });
         });
+        if self.arcgis.catalog_source == CatalogSource::Cache {
+            let saved_at = self.arcgis.catalog_saved_at.as_deref().unwrap_or("—");
+            ui.label(
+                egui::RichText::new(format!(
+                    "Catálogo en caché (guardado {saved_at}). No se pudo contactar ArcGIS; se muestran capas almacenadas."
+                ))
+                .color(theme::ACCENT)
+                .small(),
+            );
+        } else if self.arcgis.catalog_failed_services > 0 {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Catálogo parcial: {} servicios sin respuesta.",
+                    self.arcgis.catalog_failed_services
+                ))
+                .color(theme::ACCENT)
+                .small(),
+            );
+        } else if !self.arcgis.catalog.is_empty() {
+            let saved_at = self
+                .arcgis
+                .catalog
+                .first()
+                .map(|meta| meta.synced_at.as_str())
+                .unwrap_or("—");
+            ui.weak(
+                egui::RichText::new(format!("Catálogo en vivo · última consulta {saved_at}"))
+                    .small(),
+            );
+        }
         if let Some(error) = &self.arcgis.error {
             ui.colored_label(theme::DANGER, error);
         }

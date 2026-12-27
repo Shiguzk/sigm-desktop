@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use sigm_core::geodesy::{from_mercator, mercator_view_bbox, resolution_at_zoom};
 use sigm_map::Viewport;
-use sigm_sources::arcgis::{ArcgisClient, ArcgisLayerMeta, build_dynamic_export_url};
+use sigm_sources::arcgis::{
+    ArcgisClient, ArcgisLayerMeta, CatalogOutcome, CatalogSource, build_dynamic_export_url,
+};
 use walkers::{Projector, lon_lat};
 
 const REFRESH_MS: u128 = 350;
@@ -33,7 +35,11 @@ pub struct ArcgisState {
     pub loading_images: bool,
     pub opacity: f32,
     pub service_opacity: BTreeMap<String, f32>,
-    catalog_rx: Option<Receiver<Result<Vec<ArcgisLayerMeta>, String>>>,
+    pub catalog_source: CatalogSource,
+    pub catalog_saved_at: Option<String>,
+    pub catalog_complete: bool,
+    pub catalog_failed_services: usize,
+    catalog_rx: Option<Receiver<Result<CatalogOutcome, String>>>,
     image_rx: Option<Receiver<ImageJob>>,
     pending: usize,
     data_dir: PathBuf,
@@ -54,6 +60,10 @@ impl ArcgisState {
             loading_images: false,
             opacity: 0.85,
             service_opacity: BTreeMap::new(),
+            catalog_source: CatalogSource::Live,
+            catalog_saved_at: None,
+            catalog_complete: true,
+            catalog_failed_services: 0,
             catalog_rx: None,
             image_rx: None,
             pending: 0,
@@ -77,7 +87,7 @@ impl ArcgisState {
         let dir = self.data_dir.clone();
         std::thread::spawn(move || {
             let result = ArcgisClient::new(&dir)
-                .map(|client| client.fetch_catalog(true))
+                .map(|client| client.fetch_catalog_with_status(true))
                 .map_err(|error| error.to_string());
             let _ = tx.send(result);
         });
@@ -87,25 +97,41 @@ impl ArcgisState {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let catalog_done = self
-            .catalog_rx
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
+        let catalog_done = self.catalog_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = catalog_done {
             self.catalog_rx = None;
             self.loading_catalog = false;
             match result {
-                Ok(catalog) => {
+                Ok(outcome) => {
+                    if outcome.layers.is_empty()
+                        && outcome.failed_services > 0
+                        && outcome.source == CatalogSource::Live
+                    {
+                        self.error = Some(format!(
+                            "No se pudo consultar el catálogo ArcGIS ({} servicios sin respuesta y sin caché).",
+                            outcome.failed_services
+                        ));
+                    } else {
+                        self.error = None;
+                    }
+                    self.catalog_source = outcome.source;
+                    self.catalog_saved_at = outcome.saved_at.clone();
+                    self.catalog_complete = outcome.complete;
+                    self.catalog_failed_services = outcome.failed_services;
+                    if outcome.source == CatalogSource::Cache {
+                        self.error = None;
+                    }
                     if !self.seeded {
-                        for meta in &catalog {
+                        for meta in &outcome.layers {
                             if meta.visible {
-                                self.visible.insert((meta.service_id.clone(), meta.layer_id));
+                                self.visible
+                                    .insert((meta.service_id.clone(), meta.layer_id));
                             }
                         }
                         self.seeded = true;
                         self.invalidate();
                     }
-                    self.catalog = catalog;
+                    self.catalog = outcome.layers;
                 }
                 Err(error) => self.error = Some(error),
             }
@@ -142,7 +168,13 @@ impl ArcgisState {
         }
     }
 
-    fn install(&mut self, ctx: &egui::Context, service_id: &str, bbox_3857: [f64; 4], bytes: &[u8]) {
+    fn install(
+        &mut self,
+        ctx: &egui::Context,
+        service_id: &str,
+        bbox_3857: [f64; 4],
+        bytes: &[u8],
+    ) {
         let Ok(image) = image::load_from_memory(bytes) else {
             return;
         };
@@ -214,7 +246,10 @@ impl ArcgisState {
 
         let mut groups: BTreeMap<String, (String, Vec<i64>)> = BTreeMap::new();
         for meta in &self.catalog {
-            if !self.visible.contains(&(meta.service_id.clone(), meta.layer_id)) {
+            if !self
+                .visible
+                .contains(&(meta.service_id.clone(), meta.layer_id))
+            {
                 continue;
             }
             if !scale_ok(meta, scale) {
@@ -227,7 +262,8 @@ impl ArcgisState {
                 .push(meta.layer_id);
         }
         // Limpiar imágenes de servicios que ya no están visibles en esta escala.
-        self.images.retain(|img| groups.contains_key(&img.service_id));
+        self.images
+            .retain(|img| groups.contains_key(&img.service_id));
         if groups.is_empty() {
             return;
         }
@@ -246,7 +282,8 @@ impl ArcgisState {
                     width as f64,
                     height as f64,
                 );
-                let bytes = sigm_sources::arcgis::fetch_image(&export, Duration::from_secs(25)).ok();
+                let bytes =
+                    sigm_sources::arcgis::fetch_image(&export, Duration::from_secs(25)).ok();
                 let _ = tx.send(ImageJob {
                     service_id,
                     bbox_3857: bbox,

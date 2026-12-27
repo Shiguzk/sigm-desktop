@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use sigm_core::time::now_iso;
@@ -202,7 +202,23 @@ struct RawService {
     layers: Vec<RawLayer>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CatalogSource {
+    Live,
+    Cache,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogOutcome {
+    pub layers: Vec<ArcgisLayerMeta>,
+    pub source: CatalogSource,
+    pub saved_at: Option<String>,
+    pub failed_services: usize,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CatalogFile {
     saved_at: String,
     layers: Vec<ArcgisLayerMeta>,
@@ -229,11 +245,21 @@ impl ArcgisClient {
     }
 
     pub fn fetch_catalog(&self, force: bool) -> Vec<ArcgisLayerMeta> {
+        self.fetch_catalog_with_status(force).layers
+    }
+
+    pub fn fetch_catalog_with_status(&self, force: bool) -> CatalogOutcome {
         if !force {
             if let Ok(guard) = self.cache.lock() {
                 if let Some((at, data)) = guard.as_ref() {
                     if at.elapsed() < CATALOG_TTL {
-                        return data.clone();
+                        return CatalogOutcome {
+                            layers: data.clone(),
+                            source: CatalogSource::Live,
+                            saved_at: Some(now_iso()),
+                            failed_services: 0,
+                            complete: true,
+                        };
                     }
                 }
             }
@@ -243,20 +269,21 @@ impl ArcgisClient {
         let mut results = Vec::new();
         let mut failed = 0usize;
 
-        let outcomes: Vec<Result<Vec<ArcgisLayerMeta>, ArcgisError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = SIGM_SERVICES
-                .iter()
-                .map(|service| scope.spawn(|| self.fetch_service(service, &synced_at)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(ArcgisError::Http("hilo abortado".into())))
-                })
-                .collect()
-        });
+        let outcomes: Vec<Result<Vec<ArcgisLayerMeta>, ArcgisError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = SIGM_SERVICES
+                    .iter()
+                    .map(|service| scope.spawn(|| self.fetch_service(service, &synced_at)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err(ArcgisError::Http("hilo abortado".into())))
+                    })
+                    .collect()
+            });
 
         for outcome in outcomes {
             match outcome {
@@ -265,27 +292,54 @@ impl ArcgisClient {
             }
         }
 
+        if results.is_empty() && failed > 0 {
+            if let Some(cache) = self.read_cache() {
+                if !cache.layers.is_empty() {
+                    return CatalogOutcome {
+                        layers: cache.layers,
+                        source: CatalogSource::Cache,
+                        saved_at: Some(cache.saved_at),
+                        failed_services: failed,
+                        complete: false,
+                    };
+                }
+            }
+            return CatalogOutcome {
+                layers: Vec::new(),
+                source: CatalogSource::Live,
+                saved_at: None,
+                failed_services: failed,
+                complete: false,
+            };
+        }
+
         results.sort_by(|a, b| {
             let order_a = service_order(&a.service_id);
             let order_b = service_order(&b.service_id);
             order_a.cmp(&order_b).then(a.layer_id.cmp(&b.layer_id))
         });
 
-        if results.is_empty() && failed > 0 {
-            let persisted = self.read_cache();
-            if !persisted.is_empty() {
-                return persisted;
-            }
-        }
-
         if !results.is_empty() {
             if let Ok(mut guard) = self.cache.lock() {
                 *guard = Some((Instant::now(), results.clone()));
             }
-            self.write_cache(&results);
+            let saved_at = self.write_cache(&results).unwrap_or_else(now_iso);
+            return CatalogOutcome {
+                layers: results,
+                source: CatalogSource::Live,
+                saved_at: Some(saved_at),
+                failed_services: failed,
+                complete: failed == 0,
+            };
         }
 
-        results
+        CatalogOutcome {
+            layers: Vec::new(),
+            source: CatalogSource::Live,
+            saved_at: None,
+            failed_services: failed,
+            complete: failed == 0,
+        }
     }
 
     fn fetch_service(
@@ -347,11 +401,7 @@ impl ArcgisClient {
         Ok(out)
     }
 
-    pub fn identify(
-        &self,
-        services: &[(&str, &str)],
-        params: &IdentifyParams,
-    ) -> Vec<IdentifyHit> {
+    pub fn identify(&self, services: &[(&str, &str)], params: &IdentifyParams) -> Vec<IdentifyHit> {
         let mut hits = Vec::new();
         for (service_id, service_url) in services {
             let url = build_identify_url(service_url, params);
@@ -448,29 +498,37 @@ impl ArcgisClient {
             .map_err(|error| ArcgisError::Json(error.to_string()))
     }
 
-    fn read_cache(&self) -> Vec<ArcgisLayerMeta> {
-        let Ok(text) = std::fs::read_to_string(&self.cache_path) else {
-            return Vec::new();
-        };
-        serde_json::from_str::<CatalogFile>(&text)
-            .map(|file| file.layers)
-            .unwrap_or_default()
+    fn read_cache(&self) -> Option<CatalogFile> {
+        let text = std::fs::read_to_string(&self.cache_path).ok()?;
+        serde_json::from_str::<CatalogFile>(&text).ok()
     }
 
-    fn write_cache(&self, layers: &[ArcgisLayerMeta]) {
-        let Some(parent) = self.cache_path.parent() else {
-            return;
-        };
+    fn write_cache(&self, layers: &[ArcgisLayerMeta]) -> Option<String> {
+        let parent = self.cache_path.parent()?;
         if std::fs::create_dir_all(parent).is_err() {
-            return;
+            return None;
         }
+        let file_name = self.cache_path.file_name()?.to_os_string();
+        let mut tmp_name = file_name;
+        tmp_name.push(".tmp");
+        let tmp_path = parent.join(tmp_name);
+        let saved_at = now_iso();
         let file = CatalogFile {
-            saved_at: now_iso(),
+            saved_at: saved_at.clone(),
             layers: layers.to_vec(),
         };
-        if let Ok(text) = serde_json::to_string(&file) {
-            let _ = std::fs::write(&self.cache_path, text);
+        let Ok(text) = serde_json::to_string(&file) else {
+            return None;
+        };
+        if std::fs::write(&tmp_path, text).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
         }
+        if std::fs::rename(&tmp_path, &self.cache_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+        Some(saved_at)
     }
 }
 
@@ -497,10 +555,12 @@ fn geometry_from_raw(raw: Option<&str>) -> Option<ArcgisGeometry> {
 
 fn color_from_renderer(renderer: &RawRenderer) -> Option<String> {
     let symbol = renderer.symbol.as_ref()?;
-    let color = symbol
-        .color
-        .as_ref()
-        .or_else(|| symbol.outline.as_ref().and_then(|outline| outline.color.as_ref()))?;
+    let color = symbol.color.as_ref().or_else(|| {
+        symbol
+            .outline
+            .as_ref()
+            .and_then(|outline| outline.color.as_ref())
+    })?;
     if color.len() < 3 {
         return None;
     }
@@ -652,10 +712,30 @@ fn symbol_override(service_id: &str, layer_id: i64) -> Option<Value> {
             1.0,
             "esriSFSSolid",
         )),
-        ("Cuadricula", 1) => Some(fill_symbol([0, 0, 0, 0], [123, 45, 168, 255], 1.6, "esriSFSNull")),
-        ("Cuadricula", 2) => Some(fill_symbol([0, 0, 0, 0], [160, 80, 200, 255], 1.2, "esriSFSNull")),
-        ("Cuadricula", 3) => Some(fill_symbol([0, 0, 0, 0], [190, 120, 220, 255], 1.0, "esriSFSNull")),
-        ("Cuadricula", 4) => Some(fill_symbol([0, 0, 0, 0], [38, 115, 0, 255], 1.2, "esriSFSNull")),
+        ("Cuadricula", 1) => Some(fill_symbol(
+            [0, 0, 0, 0],
+            [123, 45, 168, 255],
+            1.6,
+            "esriSFSNull",
+        )),
+        ("Cuadricula", 2) => Some(fill_symbol(
+            [0, 0, 0, 0],
+            [160, 80, 200, 255],
+            1.2,
+            "esriSFSNull",
+        )),
+        ("Cuadricula", 3) => Some(fill_symbol(
+            [0, 0, 0, 0],
+            [190, 120, 220, 255],
+            1.0,
+            "esriSFSNull",
+        )),
+        ("Cuadricula", 4) => Some(fill_symbol(
+            [0, 0, 0, 0],
+            [38, 115, 0, 255],
+            1.2,
+            "esriSFSNull",
+        )),
         ("Cuadricula", 5) => Some(fill_symbol(
             [255, 255, 255, 18],
             [38, 140, 40, 255],
@@ -1021,6 +1101,41 @@ mod tests {
             Some("2019-11-13".to_string())
         );
         assert_eq!(parse_date("sin fecha"), None);
+    }
+
+    #[test]
+    fn catalog_cache_roundtrip_is_atomic_and_reports_saved_at() {
+        let dir = std::env::temp_dir().join(format!("sigm-arcgis-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client = ArcgisClient::new(&dir).expect("client");
+        let layers = vec![ArcgisLayerMeta {
+            service_id: "General_Base".into(),
+            service_name: "General_Base".into(),
+            service_url: "http://127.0.0.1/MapServer".into(),
+            layer_id: 1,
+            name: "Capa prueba".into(),
+            group: "general".into(),
+            group_label: "General".into(),
+            geometry: ArcgisGeometry::Polygon,
+            min_scale: 0.0,
+            max_scale: 0.0,
+            visible: true,
+            color: None,
+            fields: vec![],
+            copyright: String::new(),
+            synced_at: "2026-12-26T10:00:00Z".into(),
+        }];
+        let saved = client.write_cache(&layers);
+        assert!(saved.is_some());
+        assert!(dir.join("arcgis-catalog.json").exists());
+        assert!(!dir.join("arcgis-catalog.json.tmp").exists());
+        let cached = client.read_cache().expect("cache");
+        assert_eq!(cached.layers.len(), 1);
+        assert_eq!(cached.saved_at, cached.saved_at);
+        assert!(!cached.saved_at.is_empty());
+        std::fs::write(dir.join("arcgis-catalog.json"), "roto").expect("corrupt");
+        assert!(client.read_cache().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
