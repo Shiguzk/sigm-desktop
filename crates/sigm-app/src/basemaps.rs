@@ -25,8 +25,9 @@ pub struct BasemapDef {
     pub tile_size: u32,
 }
 
-pub const ESRI_REFERENCE_TILES: &[&str] =
-    &["https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"];
+pub const ESRI_REFERENCE_TILES: &[&str] = &[
+    "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+];
 
 pub const BASEMAPS: [BasemapDef; 8] = [
     BasemapDef {
@@ -272,13 +273,21 @@ mod tests {
         assert_eq!(count, 8);
         for def in &BASEMAPS {
             assert!(def.tiles.iter().all(|t| t.contains("{z}")));
-            assert!(def.tiles.iter().all(|t| t.contains("{x}") && t.contains("{y}")));
+            assert!(
+                def.tiles
+                    .iter()
+                    .all(|t| t.contains("{x}") && t.contains("{y}"))
+            );
         }
     }
 
     #[test]
     fn tile_url_replaces_placeholders() {
-        let url = source(BasemapId::EsriImagery).tile_url(TileId { x: 3, y: 5, zoom: 7 });
+        let url = source(BasemapId::EsriImagery).tile_url(TileId {
+            x: 3,
+            y: 5,
+            zoom: 7,
+        });
         assert_eq!(
             url,
             "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/7/5/3"
@@ -289,7 +298,11 @@ mod tests {
     fn template_source_replaces_wayback_placeholders() {
         let source = TemplateSource::single("https://a/{z}/{y}/{x}");
         assert_eq!(
-            source.tile_url(TileId { x: 2, y: 4, zoom: 9 }),
+            source.tile_url(TileId {
+                x: 2,
+                y: 4,
+                zoom: 9
+            }),
             "https://a/9/4/2"
         );
     }

@@ -347,44 +347,42 @@ pub fn find_snap(
         }
     };
 
-    let try_polyline =
-        |best: &mut Option<SnapHit>, pts: &[LatLng], closed: bool, label: &str| {
-            if config.mode != SnapMode::Edge {
-                for &pt in pts {
-                    try_point(best, pt, SnapKind::Vertex, label);
+    let try_polyline = |best: &mut Option<SnapHit>, pts: &[LatLng], closed: bool, label: &str| {
+        if config.mode != SnapMode::Edge {
+            for &pt in pts {
+                try_point(best, pt, SnapKind::Vertex, label);
+            }
+        }
+        if config.mode != SnapMode::Vertex && pts.len() >= 2 {
+            let count = if closed { pts.len() } else { pts.len() - 1 };
+            for i in 0..count {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                let pa = projector.project(lon_lat(a.lng, a.lat));
+                let pb = projector.project(lon_lat(b.lng, b.lat));
+                if !(pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite()) {
+                    continue;
+                }
+                let (t, sp) = project_cursor_to_segment(
+                    cursor_px,
+                    egui::pos2(pa.x, pa.y),
+                    egui::pos2(pb.x, pb.y),
+                );
+                let dist = cursor_px.distance(sp);
+                if dist <= tol && best.as_ref().is_none_or(|b| dist < b.dist_px) {
+                    let lat = a.lat + (b.lat - a.lat) * t as f64;
+                    let lng = a.lng + (b.lng - a.lng) * t as f64;
+                    *best = Some(SnapHit {
+                        point: LatLng::new(lat, lng),
+                        screen: sp,
+                        dist_px: dist,
+                        kind: SnapKind::Edge,
+                        layer_label: label.to_string(),
+                    });
                 }
             }
-            if config.mode != SnapMode::Vertex && pts.len() >= 2 {
-                let count = if closed { pts.len() } else { pts.len() - 1 };
-                for i in 0..count {
-                    let a = pts[i];
-                    let b = pts[(i + 1) % pts.len()];
-                    let pa = projector.project(lon_lat(a.lng, a.lat));
-                    let pb = projector.project(lon_lat(b.lng, b.lat));
-                    if !(pa.x.is_finite() && pa.y.is_finite() && pb.x.is_finite() && pb.y.is_finite())
-                    {
-                        continue;
-                    }
-                    let (t, sp) = project_cursor_to_segment(
-                        cursor_px,
-                        egui::pos2(pa.x, pa.y),
-                        egui::pos2(pb.x, pb.y),
-                    );
-                    let dist = cursor_px.distance(sp);
-                    if dist <= tol && best.as_ref().is_none_or(|b| dist < b.dist_px) {
-                        let lat = a.lat + (b.lat - a.lat) * t as f64;
-                        let lng = a.lng + (b.lng - a.lng) * t as f64;
-                        *best = Some(SnapHit {
-                            point: LatLng::new(lat, lng),
-                            screen: sp,
-                            dist_px: dist,
-                            kind: SnapKind::Edge,
-                            layer_label: label.to_string(),
-                        });
-                    }
-                }
-            }
-        };
+        }
+    };
 
     // 1. Capas ANM locales cargadas
     for feature in loaded {
@@ -461,11 +459,7 @@ pub fn find_snap(
     best
 }
 
-pub fn project_cursor_to_segment(
-    p: egui::Pos2,
-    a: egui::Pos2,
-    b: egui::Pos2,
-) -> (f32, egui::Pos2) {
+pub fn project_cursor_to_segment(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> (f32, egui::Pos2) {
     let ab = b - a;
     let len_sq = ab.length_sq();
     if len_sq < 1e-6 {
@@ -479,8 +473,8 @@ pub fn draw_indicator(painter: &egui::Painter, hit: &SnapHit) {
     let p = hit.screen;
     let color = match hit.kind {
         SnapKind::Vertex => egui::Color32::from_rgb(245, 158, 11), // ámbar
-        SnapKind::Edge => egui::Color32::from_rgb(56, 189, 248),    // cian
-        SnapKind::Point => egui::Color32::from_rgb(74, 222, 128),   // verde
+        SnapKind::Edge => egui::Color32::from_rgb(56, 189, 248),   // cian
+        SnapKind::Point => egui::Color32::from_rgb(74, 222, 128),  // verde
     };
     let bg = egui::Color32::from_rgba_unmultiplied(13, 17, 23, 210);
     match hit.kind {

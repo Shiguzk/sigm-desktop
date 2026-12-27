@@ -293,10 +293,10 @@ impl Tools {
             let (color, fill) = style_for(shape.kind);
             let closed = matches!(shape.kind, Kind::Area | Kind::Polygon);
             draw_geometry(&painter, projector, &shape.points, closed, color, fill);
-            if let Some(label) = &shape.label {
-                if let Some(pos) = first_screen(projector, &shape.points) {
-                    draw_pill(&painter, pos + egui::vec2(8.0, -8.0), label, color);
-                }
+            if let Some(label) = &shape.label
+                && let Some(pos) = first_screen(projector, &shape.points)
+            {
+                draw_pill(&painter, pos + egui::vec2(8.0, -8.0), label, color);
             }
             label_shape(&painter, projector, shape, self.unit);
         }
@@ -349,10 +349,10 @@ impl Tools {
             }
             _ => String::new(),
         };
-        if !label.is_empty() {
-            if let Some(pos) = points.last().and_then(|p| screen_pos(projector, *p)) {
-                draw_pill(&painter, pos + egui::vec2(12.0, -12.0), &label, color);
-            }
+        if !label.is_empty()
+            && let Some(pos) = points.last().and_then(|p| screen_pos(projector, *p))
+        {
+            draw_pill(&painter, pos + egui::vec2(12.0, -12.0), &label, color);
         }
     }
 }
@@ -397,22 +397,22 @@ fn draw_geometry(
             flat.push(p.x as f64);
             flat.push(p.y as f64);
         }
-        if let Ok(indices) = earcutr::earcut(&flat, &[], 2) {
-            if indices.len() >= 3 {
-                let mut mesh = egui::Mesh::default();
-                mesh.vertices.reserve(screen.len());
-                for pos in &screen {
-                    mesh.vertices.push(egui::epaint::Vertex {
-                        pos: *pos,
-                        uv: egui::epaint::WHITE_UV,
-                        color: fill,
-                    });
-                }
-                for tri in indices.chunks_exact(3) {
-                    mesh.add_triangle(tri[0] as u32, tri[1] as u32, tri[2] as u32);
-                }
-                painter.add(egui::Shape::mesh(mesh));
+        if let Ok(indices) = earcutr::earcut(&flat, &[], 2)
+            && indices.len() >= 3
+        {
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(screen.len());
+            for pos in &screen {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: *pos,
+                    uv: egui::epaint::WHITE_UV,
+                    color: fill,
+                });
             }
+            for tri in indices.as_chunks::<3>().0 {
+                mesh.add_triangle(tri[0] as u32, tri[1] as u32, tri[2] as u32);
+            }
+            painter.add(egui::Shape::mesh(mesh));
         }
         painter.add(egui::Shape::closed_line(
             screen.clone(),

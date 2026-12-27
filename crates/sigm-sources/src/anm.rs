@@ -433,19 +433,19 @@ fn walk_coords(value: &Value, bbox: &mut Option<Bbox>) {
     let Some(items) = value.as_array() else {
         return;
     };
-    if items.len() >= 2 {
-        if let (Some(lng), Some(lat)) = (items[0].as_f64(), items[1].as_f64()) {
-            *bbox = Some(match *bbox {
-                None => Bbox::new(lng, lat, lng, lat),
-                Some(current) => Bbox::new(
-                    current.min_lng.min(lng),
-                    current.min_lat.min(lat),
-                    current.max_lng.max(lng),
-                    current.max_lat.max(lat),
-                ),
-            });
-            return;
-        }
+    if items.len() >= 2
+        && let (Some(lng), Some(lat)) = (items[0].as_f64(), items[1].as_f64())
+    {
+        *bbox = Some(match *bbox {
+            None => Bbox::new(lng, lat, lng, lat),
+            Some(current) => Bbox::new(
+                current.min_lng.min(lng),
+                current.min_lat.min(lat),
+                current.max_lng.max(lng),
+                current.max_lat.max(lat),
+            ),
+        });
+        return;
     }
     for item in items {
         walk_coords(item, bbox);

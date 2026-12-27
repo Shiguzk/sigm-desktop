@@ -34,7 +34,11 @@ pub struct LayerStyle {
 
 impl Default for LayerStyle {
     fn default() -> Self {
-        Self { color: "#f59e0b".to_string(), opacity: 0.8, width: 2.0 }
+        Self {
+            color: "#f59e0b".to_string(),
+            opacity: 0.8,
+            width: 2.0,
+        }
     }
 }
 

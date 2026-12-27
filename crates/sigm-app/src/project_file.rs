@@ -57,10 +57,10 @@ pub fn parse_project_file(raw: &str) -> Result<ProjectFile, String> {
         serde_json::from_value::<HashMap<String, LayerStyle>>(styles.clone())
             .map_err(|error| format!("styles inválido: {error}"))?;
     }
-    if let Some(basemap) = object.get("basemap") {
-        if !basemap.is_string() {
-            return Err("basemap debe ser texto".into());
-        }
+    if let Some(basemap) = object.get("basemap")
+        && !basemap.is_string()
+    {
+        return Err("basemap debe ser texto".into());
     }
     let name = object
         .get("name")

@@ -232,7 +232,7 @@ impl ArcgisState {
         self.last_visible = self.visible.clone();
         self.last_request = Instant::now();
 
-        let scale = resolution_at_zoom(viewport.zoom, viewport.center.lat) * 3779.527_559_055_118;
+        let scale = resolution_at_zoom(viewport.zoom, viewport.center.lat) * 3_779.527_559_055_118;
         let bbox = mercator_view_bbox(
             viewport.center.lat,
             viewport.center.lng,

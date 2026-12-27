@@ -302,20 +302,18 @@ impl ArcgisClient {
     }
 
     pub fn fetch_catalog_with_status(&self, force: bool) -> CatalogOutcome {
-        if !force {
-            if let Ok(guard) = self.cache.lock() {
-                if let Some((at, data)) = guard.as_ref() {
-                    if at.elapsed() < CATALOG_TTL {
-                        return CatalogOutcome {
-                            layers: data.clone(),
-                            source: CatalogSource::Live,
-                            saved_at: Some(now_iso()),
-                            failed_services: 0,
-                            complete: true,
-                        };
-                    }
-                }
-            }
+        if !force
+            && let Ok(guard) = self.cache.lock()
+            && let Some((at, data)) = guard.as_ref()
+            && at.elapsed() < CATALOG_TTL
+        {
+            return CatalogOutcome {
+                layers: data.clone(),
+                source: CatalogSource::Live,
+                saved_at: Some(now_iso()),
+                failed_services: 0,
+                complete: true,
+            };
         }
 
         let synced_at = now_iso();
@@ -347,16 +345,16 @@ impl ArcgisClient {
         }
 
         if results.is_empty() && failed > 0 {
-            if let Some(cache) = self.read_cache() {
-                if !cache.layers.is_empty() {
-                    return CatalogOutcome {
-                        layers: cache.layers,
-                        source: CatalogSource::Cache,
-                        saved_at: Some(cache.saved_at),
-                        failed_services: failed,
-                        complete: false,
-                    };
-                }
+            if let Some(cache) = self.read_cache()
+                && !cache.layers.is_empty()
+            {
+                return CatalogOutcome {
+                    layers: cache.layers,
+                    source: CatalogSource::Cache,
+                    saved_at: Some(cache.saved_at),
+                    failed_services: failed,
+                    complete: false,
+                };
             }
             return CatalogOutcome {
                 layers: Vec::new(),
@@ -958,15 +956,15 @@ pub fn build_identify_url(service_url: &str, params: &IdentifyParams) -> String 
         );
         query.append_pair("returnGeometry", "false");
         query.append_pair("f", "json");
-        if let Some(layer_ids) = &params.layer_ids {
-            if !layer_ids.is_empty() {
-                let ids = layer_ids
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                query.append_pair("layers", &format!("all:{ids}"));
-            }
+        if let Some(layer_ids) = &params.layer_ids
+            && !layer_ids.is_empty()
+        {
+            let ids = layer_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            query.append_pair("layers", &format!("all:{ids}"));
         }
     }
     url.to_string()
@@ -991,14 +989,12 @@ impl WaybackClient {
     }
 
     pub fn releases(&self, force: bool) -> Result<Vec<WaybackRelease>, ArcgisError> {
-        if !force {
-            if let Ok(guard) = self.cache.lock() {
-                if let Some((at, data)) = guard.as_ref() {
-                    if at.elapsed() < CATALOG_TTL {
-                        return Ok(data.clone());
-                    }
-                }
-            }
+        if !force
+            && let Ok(guard) = self.cache.lock()
+            && let Some((at, data)) = guard.as_ref()
+            && at.elapsed() < CATALOG_TTL
+        {
+            return Ok(data.clone());
         }
 
         let response = self

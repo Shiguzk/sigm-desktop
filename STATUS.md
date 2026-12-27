@@ -1,21 +1,41 @@
 # SIGM Desktop — Estado de ejecución
 
-**Actualizado:** 2026-10-26 (v0.4.1)  
+**Actualizado:** 2026-12-26 (v0.6.0, en desarrollo; sin release publicado)  
 **Fase:** **M0 cerrada (FPS medido)** · M1 avanzada · **M2 ampliada (datos núcleo + 121 capas de contexto)** · **M4 ampliada (proyectos/escenas, estilo por capa ANM, identificadores de cuadrícula)** · M5 parcial · M6 (importación GPX/KML/KMZ, medidas en el mapa, estilo por figura, mapas base HD, opacidades independientes, cuadrícula visible y snap sobre servicios)  
 **Workspace:** `E:\Dev\sigm-desktop`
 
-## Estado 0.6.0 (en desarrollo)
+## Estado 0.6.0
 
-La versión 0.6.0 está en desarrollo en el workspace Rust (5 crates, edition 2024); todavía no hay release publicado. El contenido inferior de este archivo describe la versión 0.4.1 y se conserva como historial.
+La versión **0.6.0** está completa en el workspace Rust (5 crates, edition 2024) y verificada localmente en Windows 11 x64. **No hay release publicado**: el tag/release queda bloqueado hasta completar la prueba en una VM/Windows Sandbox limpia y el commit/push en el repo de staging. El contenido inferior de este archivo describe la versión 0.4.1 y se conserva como historial.
 
 | Etapa | Estado | Gate |
 |---|---|---|
 | 0.6.1 Geodesia elipsoidal y aviso legal verificable | Completada (sin smoke UI manual) | Cerrado |
 | 0.6.2 Sincronización atómica y recuperable con estado por capa | Completada | Cerrado |
 | 0.6.3 Pruebas de integración HTTP sin Internet | Completada | Cerrado |
-| 0.6.4 Guía de uso y proyecto de ejemplo | Código y docs completados; verificación local con `cargo test` y fixture `seed_demo_fixture` | G4 verificado en dev; pendiente copia y commit en staging |
-| 0.6.5 Capturas PNG/GIF de la app real | Pendiente de ejecutar capturas | Abierto |
-| 0.6.6 Instalador Windows x64 con CI | Pendiente de probar instalador y CI | Abierto |
+| 0.6.4 Guía de uso y proyecto de ejemplo | Completada; verificación local con `cargo test` y fixture `seed_demo_fixture` | G4 verificado en dev; pendiente copia y commit en staging |
+| 0.6.5 Capturas PNG/GIF de la app real | 3 PNG 1360×840 y GIF 960×592 (12 frames) capturados de la app real con datos sintéticos; `docs/CAPTURAS.md` y `verify_assets.py` OK | Abierto (G5 cerrado) |
+| 0.6.6 Instalador Windows x64 con CI | `--self-check`, versión 0.6.0, instalador, pruebas locales y CI implementados y verificados en perfil limpio local | Parcial: G6 pendiente de VM/Windows Sandbox limpia y CI remoto en verde |
+
+### Verificación local 0.6.0 (2026-12-26)
+
+- `cargo fmt --all -- --check`: OK.
+- `cargo clippy --workspace --all-targets -- -D warnings`: OK, sin warnings (se corrigieron warnings preexistentes de estilos y se usó `#[expect(..., reason = "...")]` en dos firmas existentes).
+- `cargo test --workspace --locked`: **111 pruebas OK, 0 fallos, 5 ignoradas** (app: 53 OK + 3 ignoradas; `tests/self_check.rs`: 1 OK; core: 20 OK; data: 8 OK; map: 2 OK; sources: 17 OK + 2 ignoradas; integración HTTP: 10 OK). Las 5 ignoradas son las pruebas live de ANM/ArcGIS y `seed_demo_fixture`.
+- `cargo build --release -p sigm-app --locked`: OK; `target\release\sigm-desktop.exe` (23 915 008 bytes, SHA-256 `1d71c3ac355e84789b894d5cd04c7d22f095443c380fd6e236a40bca0cb2ef3f`).
+- `powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1`: OK con Inno Setup 6.7.3; `dist\SIGM-Desktop-0.6.0-setup-x64.exe` (9 222 985 bytes, SHA-256 `bb30e80704d50bd828b7e983ea65f828a815f7fea16d30bf9bbf515a37db20fa`) y `dist\SHA256SUMS.txt`.
+- `powershell -ExecutionPolicy Bypass -File scripts\test_installer.ps1`: **PASS** en perfil limpio local (instalación silenciosa, `--self-check` con `status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok`, arranque GUI, captura `smoke.png` 1376x879 de 1 839 294 bytes, desinstalación silenciosa y sin acceso directo residual).
+- `--self-check` no requiere red ni GUI y escribe `<data_dir>\self-check.txt`; probado por `cargo test -p sigm-app --test self_check` y con el exe instalado.
+- Evidencia completa: [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md) y [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md).
+
+### Límites conocidos y pendientes
+
+- **G6 pendiente**: la prueba del instalador se ejecutó en un perfil limpio local, no en una VM/Windows Sandbox limpia (este equipo no tiene `WindowsSandbox.exe`). Antes de publicar el release hay que ejecutar `scripts\test_installer.ps1` en una VM Windows x64 limpia.
+- CI remoto (GitHub Actions, `.github/workflows/ci.yml`) aún no se ha ejecutado: falta copiar los cambios y hacer commit/push en el repo de staging.
+- Las pruebas live de ANM y ArcGIS siguen `#[ignore]` y no se ejecutaron; las pruebas de integración HTTP son offline.
+- Las capturas PNG/GIF (etapa 0.6.5) están en `docs/assets/` y verificadas (`scripts\verify_assets.py`); detalle en `docs/CAPTURAS.md`.
+- Datos 0.5.0: la recuperación al iniciar migra automáticamente `data\anm\status.json` y los GeoJSON legados al formato versionado; el directorio de datos del usuario sigue siendo `co.sigm.desktop/v0.5` por compatibilidad.
+- El instalador y el binario no están firmados; SmartScreen puede mostrar advertencia.
 
 - Guía de uso: [`docs/GUIA-DE-USO.md`](docs/GUIA-DE-USO.md).
 - Proyecto sintético de ejemplo: [`examples/proyecto-ejemplo.json`](examples/proyecto-ejemplo.json) y [`examples/demo/demo_data.json`](examples/demo/demo_data.json).

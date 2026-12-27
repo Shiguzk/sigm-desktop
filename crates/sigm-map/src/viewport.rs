@@ -47,8 +47,14 @@ mod tests {
 
     #[test]
     fn padding_grows_when_zoomed_out() {
-        let near = Viewport { zoom: 12.0, ..Viewport::default() };
-        let far = Viewport { zoom: 4.0, ..Viewport::default() };
+        let near = Viewport {
+            zoom: 12.0,
+            ..Viewport::default()
+        };
+        let far = Viewport {
+            zoom: 4.0,
+            ..Viewport::default()
+        };
         assert!(far.bounds_pad_deg() > near.bounds_pad_deg());
     }
 }

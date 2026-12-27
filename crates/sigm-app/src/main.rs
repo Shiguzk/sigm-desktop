@@ -34,8 +34,8 @@ use sigm_core::{
 };
 use sigm_data::{Db, DbInfo, FeatureRecord, LayerAvailability};
 use sigm_map::Viewport;
-use sigm_sources::anm::{ANM_LAYERS, AnmProgress, Phase, layer_def};
-use sigm_sources::arcgis::{CatalogSource, WaybackClient, WaybackRelease};
+use sigm_sources::anm::{ANM_LAYERS, AnmClient, AnmProgress, Phase, layer_def};
+use sigm_sources::arcgis::{ArcgisClient, CatalogSource, WaybackClient, WaybackRelease};
 use walkers::{HttpTiles, Map, MapMemory, PmTiles, Position, Tiles, lon_lat};
 
 use anm_sync::{AnmStore, LayerStatus, SyncEvent, freshness_label, spawn_sync};
@@ -55,6 +55,8 @@ const SEARCH_LIMIT: usize = 100;
 const MAX_FEATURES: usize = 10_000;
 const RELOAD_DEBOUNCE_MS: u64 = 160;
 
+type LayerGroupRows = BTreeMap<String, Vec<(String, i64, String, Option<String>)>>;
+
 fn max_features_for_zoom(zoom: f64) -> usize {
     if zoom < 7.0 {
         1_200
@@ -68,6 +70,9 @@ fn max_features_for_zoom(zoom: f64) -> usize {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|arg| arg == "--self-check") {
+        std::process::exit(run_self_check());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 840.0])
@@ -80,6 +85,65 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(SigmApp::new(cc)))),
     )
+}
+
+fn run_self_check() -> i32 {
+    let data_dir = sigm_data::data_dir();
+    let db_path = sigm_data::default_db_path();
+    let mut lines = vec![
+        format!("version={}", env!("CARGO_PKG_VERSION")),
+        format!("data_dir={}", data_dir.display()),
+        format!("db={}", db_path.display()),
+    ];
+    let mut ok = true;
+    let legal_ok = LEGAL_NOTICE.starts_with("SIGM Desktop presenta")
+        && LEGAL_NOTICE.ends_with("autoridades competentes.");
+    lines.push(format!(
+        "legal_notice={}",
+        if legal_ok { "ok" } else { "error" }
+    ));
+    ok &= legal_ok;
+    match Db::open(&db_path) {
+        Ok(db) => {
+            let schema = db.info().map(|info| info.schema_version).unwrap_or(0);
+            lines.push(format!("schema={schema}"));
+            ok &= schema == sigm_data::SCHEMA_VERSION;
+            let store = AnmStore::new(&data_dir);
+            match store.ensure().and_then(|_| store.recover(&db)) {
+                Ok(report) => lines.push(format!(
+                    "recovery=ok staging={} orphans={} migrated={}",
+                    report.staging_removed, report.orphans_removed, report.migrated_legacy
+                )),
+                Err(error) => {
+                    ok = false;
+                    lines.push(format!("recovery=error {error}"));
+                }
+            }
+        }
+        Err(error) => {
+            ok = false;
+            lines.push(format!("db=error {error}"));
+        }
+    }
+    match AnmClient::new() {
+        Ok(_) => lines.push("anm_client=ok".into()),
+        Err(error) => {
+            ok = false;
+            lines.push(format!("anm_client=error {error}"));
+        }
+    }
+    match ArcgisClient::new(&data_dir) {
+        Ok(_) => lines.push("arcgis_client=ok".into()),
+        Err(error) => {
+            ok = false;
+            lines.push(format!("arcgis_client=error {error}"));
+        }
+    }
+    lines.insert(0, format!("status={}", if ok { "ok" } else { "error" }));
+    let report_path = data_dir.join("self-check.txt");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::write(&report_path, lines.join("\n") + "\n");
+    if ok { 0 } else { 1 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -701,18 +765,18 @@ impl SigmApp {
     }
 
     fn poll_shot(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &mut self.pending_shot {
-            if !job.sent {
-                if job.started.elapsed() >= Duration::from_millis(750) {
-                    let (tx, rx) = channel();
-                    self.shot_rx = Some(rx);
-                    ctx.request_screenshot(move |shot| {
-                        let _ = tx.send(shot);
-                    });
-                    job.sent = true;
-                }
-                ctx.request_repaint_after(Duration::from_millis(50));
+        if let Some(job) = &mut self.pending_shot
+            && !job.sent
+        {
+            if job.started.elapsed() >= Duration::from_millis(750) {
+                let (tx, rx) = channel();
+                self.shot_rx = Some(rx);
+                ctx.request_screenshot(move |shot| {
+                    let _ = tx.send(shot);
+                });
+                job.sent = true;
             }
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         let received = self.shot_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(shot) = received {
@@ -863,10 +927,10 @@ impl SigmApp {
         if !self.styles_dirty {
             return;
         }
-        if let Ok(raw) = serde_json::to_string(&self.styles) {
-            if self.db.set_pref("layerStyles", &raw).is_ok() {
-                self.styles_dirty = false;
-            }
+        if let Ok(raw) = serde_json::to_string(&self.styles)
+            && self.db.set_pref("layerStyles", &raw).is_ok()
+        {
+            self.styles_dirty = false;
         }
     }
 
@@ -882,10 +946,10 @@ impl SigmApp {
     }
 
     fn apply_scene(&mut self, scene: &serde_json::Value, ctx: &egui::Context) {
-        if let Some(slug) = scene.get("basemap").and_then(|value| value.as_str()) {
-            if let Some(id) = BasemapId::from_slug(slug) {
-                self.set_basemap(id, ctx);
-            }
+        if let Some(slug) = scene.get("basemap").and_then(|value| value.as_str())
+            && let Some(id) = BasemapId::from_slug(slug)
+        {
+            self.set_basemap(id, ctx);
         }
         if let Some(visible) = scene.get("visible").and_then(|value| value.as_array()) {
             self.visible_layers = visible
@@ -895,13 +959,12 @@ impl SigmApp {
             self.persist_visible_layers();
             self.reload_requested = true;
         }
-        if let Some(styles) = scene.get("styles") {
-            if let Ok(parsed) =
+        if let Some(styles) = scene.get("styles")
+            && let Ok(parsed) =
                 serde_json::from_value::<HashMap<String, LayerStyle>>(styles.clone())
-            {
-                self.styles = parsed;
-                self.styles_dirty = true;
-            }
+        {
+            self.styles = parsed;
+            self.styles_dirty = true;
         }
         if let Some(center) = scene.get("center").and_then(|value| value.as_array()) {
             let lat = center.first().and_then(|value| value.as_f64());
@@ -1364,11 +1427,11 @@ impl SigmApp {
                 Err(error) => self.toast(format!("Error: {error}"), ToastTone::Error),
             }
         }
-        if let Some(id) = delete_id {
-            if self.db.delete_project(&id).unwrap_or(false) {
-                self.toast("Proyecto eliminado", ToastTone::Info);
-                self.projects = self.db.list_projects().unwrap_or_default();
-            }
+        if let Some(id) = delete_id
+            && self.db.delete_project(&id).unwrap_or(false)
+        {
+            self.toast("Proyecto eliminado", ToastTone::Info);
+            self.projects = self.db.list_projects().unwrap_or_default();
         }
     }
 
@@ -2277,14 +2340,13 @@ impl SigmApp {
                     };
                     if let (Some(source_id), Some(target_id)) =
                         (visible.get(index), visible.get(target))
-                    {
-                        if let (Some(sp), Some(tp)) = (
+                        && let (Some(sp), Some(tp)) = (
                             self.layer_order.iter().position(|id| id == source_id),
                             self.layer_order.iter().position(|id| id == target_id),
-                        ) {
-                            self.layer_order.swap(sp, tp);
-                            changed = true;
-                        }
+                        )
+                    {
+                        self.layer_order.swap(sp, tp);
+                        changed = true;
                     }
                 }
                 if changed {
@@ -2354,8 +2416,7 @@ impl SigmApp {
             let q = self.sigm_filter.trim().to_lowercase();
 
             // Group layers preserving order
-            let mut groups: BTreeMap<String, Vec<(String, i64, String, Option<String>)>> =
-                BTreeMap::new();
+            let mut groups: LayerGroupRows = BTreeMap::new();
             for meta in &self.arcgis.catalog {
                 if !q.is_empty() && !meta.name.to_lowercase().contains(&q) {
                     continue;
@@ -2602,13 +2663,11 @@ impl SigmApp {
             .button("Abrir PMTiles…")
             .on_hover_text("Cargar archivo local .pmtiles (teselas ráster)")
             .clicked()
-        {
-            if let Some(path) = rfd::FileDialog::new()
+            && let Some(path) = rfd::FileDialog::new()
                 .add_filter("PMTiles", &["pmtiles"])
                 .pick_file()
-            {
-                self.open_pmtiles(path, ctx);
-            }
+        {
+            self.open_pmtiles(path, ctx);
         }
     }
 
@@ -2695,14 +2754,13 @@ impl SigmApp {
                         if ui.small_button("×").on_hover_text("Eliminar").clicked() {
                             remove_shape = Some(shape.id);
                         }
-                        if let Some(bbox) = shape.bbox() {
-                            if ui
+                        if let Some(bbox) = shape.bbox()
+                            && ui
                                 .small_button("Ir")
                                 .on_hover_text("Centrar en mapa")
                                 .clicked()
-                            {
-                                zoom_bbox = Some(bbox);
-                            }
+                        {
+                            zoom_bbox = Some(bbox);
                         }
                     });
                 });
@@ -3260,14 +3318,14 @@ impl eframe::App for SigmApp {
                         if response.secondary_clicked() {
                             tool_finish = true;
                         }
-                    } else if response.clicked() {
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            let point = projector.unproject(pos.to_vec2());
-                            for feature in loaded.iter().rev() {
-                                if features::contains(feature, point.x(), point.y()) {
-                                    clicked_hit = Some(feature.id);
-                                    break;
-                                }
+                    } else if response.clicked()
+                        && let Some(pos) = response.interact_pointer_pos()
+                    {
+                        let point = projector.unproject(pos.to_vec2());
+                        for feature in loaded.iter().rev() {
+                            if features::contains(feature, point.x(), point.y()) {
+                                clicked_hit = Some(feature.id);
+                                break;
                             }
                         }
                     }
@@ -3308,10 +3366,10 @@ impl eframe::App for SigmApp {
                 if tool_finish {
                     self.tools.finish();
                 }
-                if let Some(id) = clicked_hit {
-                    if let Ok(Some(record)) = self.db.get_feature(id) {
-                        self.select_feature(Some(record));
-                    }
+                if let Some(id) = clicked_hit
+                    && let Ok(Some(record)) = self.db.get_feature(id)
+                {
+                    self.select_feature(Some(record));
                 }
                 self.viewport.width_px = ui.max_rect().width();
                 self.viewport.height_px = ui.max_rect().height();
@@ -3458,10 +3516,10 @@ fn layer_name(id: &str) -> &'static str {
 fn feature_name(feature: &FeatureRecord) -> String {
     let sigm = &feature.props["_sigm"];
     for key in ["nombre", "expediente"] {
-        if let Some(value) = sigm.get(key).and_then(|value| value.as_str()) {
-            if !value.is_empty() {
-                return value.to_string();
-            }
+        if let Some(value) = sigm.get(key).and_then(|value| value.as_str())
+            && !value.is_empty()
+        {
+            return value.to_string();
         }
     }
     format!("#{}", feature.id)

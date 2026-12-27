@@ -229,7 +229,7 @@ pub fn draw(
                         color: fill,
                     });
                 }
-                for tri in ring.indices.chunks_exact(3) {
+                for tri in ring.indices.as_chunks::<3>().0 {
                     fill_mesh.add_triangle(
                         base + tri[0] as u32,
                         base + tri[1] as u32,
@@ -262,11 +262,7 @@ pub fn draw(
     drawn
 }
 
-pub fn draw_highlight(
-    painter: &egui::Painter,
-    projector: &Projector,
-    feature: &LoadedFeature,
-) {
+pub fn draw_highlight(painter: &egui::Painter, projector: &Projector, feature: &LoadedFeature) {
     let glow = egui::Color32::from_rgba_unmultiplied(56, 189, 248, 95);
     let line = egui::Color32::from_rgb(56, 189, 248);
     let fill = egui::Color32::from_rgba_unmultiplied(56, 189, 248, 35);
@@ -295,7 +291,7 @@ pub fn draw_highlight(
                     color: fill,
                 });
             }
-            for tri in ring.indices.chunks_exact(3) {
+            for tri in ring.indices.as_chunks::<3>().0 {
                 fill_mesh.add_triangle(
                     base + tri[0] as u32,
                     base + tri[1] as u32,
@@ -318,7 +314,11 @@ pub fn draw_highlight(
     for [lng, lat] in &feature.points {
         let v = projector.project(lon_lat(*lng, *lat));
         let pos = egui::pos2(v.x, v.y);
-        painter.circle_filled(pos, 7.0, egui::Color32::from_rgba_unmultiplied(56, 189, 248, 70));
+        painter.circle_filled(
+            pos,
+            7.0,
+            egui::Color32::from_rgba_unmultiplied(56, 189, 248, 70),
+        );
         painter.circle_stroke(pos, 6.0, egui::Stroke::new(2.0, line));
     }
 }
@@ -375,8 +375,7 @@ fn point_in_ring(points: &[[f64; 2]], lng: f64, lat: f64) -> bool {
         let yi = points[i][1];
         let xj = points[j][0];
         let yj = points[j][1];
-        let intersect =
-            (yi > lat) != (yj > lat) && (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi);
+        let intersect = (yi > lat) != (yj > lat) && (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi);
         if intersect {
             inside = !inside;
         }
@@ -423,7 +422,7 @@ mod tests {
         let loaded = parse(&record(geom), egui::Color32::RED).expect("feature");
         let ring = &loaded.rings[0];
         assert_eq!(ring.indices.len(), (ring.points.len() - 2) * 3);
-        assert!(ring.indices.chunks_exact(3).all(|tri| {
+        assert!(ring.indices.as_chunks::<3>().0.iter().all(|tri| {
             tri[0] < ring.points.len() && tri[1] < ring.points.len() && tri[2] < ring.points.len()
         }));
     }

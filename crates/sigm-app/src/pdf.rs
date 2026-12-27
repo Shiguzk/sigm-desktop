@@ -86,15 +86,13 @@ impl PdfPage {
     }
 
     pub fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: Color) {
-        self.ops.push(Op::Rect {
-            x,
-            y,
-            w,
-            h,
-            color,
-        });
+        self.ops.push(Op::Rect { x, y, w, h, color });
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "firma de dibujo de imagen PDF existente"
+    )]
     pub fn image(&mut self, jpeg: Vec<u8>, px_w: u32, px_h: u32, x: f64, y: f64, w: f64, h: f64) {
         self.ops.push(Op::Image {
             jpeg,
@@ -146,13 +144,7 @@ impl PdfPage {
                         text = escape_pdf_text(text),
                     ));
                 }
-                Op::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    color,
-                } => {
+                Op::Rect { x, y, w, h, color } => {
                     content.push_str(&format!(
                         "{r:.3} {g:.3} {b:.3} rg {x:.2} {y:.2} {w:.2} {h:.2} re f\n",
                         r = color.r,
@@ -217,10 +209,7 @@ impl PdfPage {
         image_index = 0;
         for op in &self.ops {
             let Op::Image {
-                jpeg,
-                px_w,
-                px_h,
-                ..
+                jpeg, px_w, px_h, ..
             } = op
             else {
                 continue;
@@ -304,8 +293,22 @@ mod tests {
     fn builds_minimal_pdf_with_image_and_text() {
         let mut page = PdfPage::new(8.5, 11.0);
         page.rect(0.0, 0.0, 8.5 * 72.0, 11.0 * 72.0, Color::WHITE);
-        page.text(72.0, 720.0, 18.0, "Mapa minero (prueba)", true, Color::BLACK);
-        page.text(72.0, 700.0, 10.0, "1:25.000 · 2026-11-11", false, Color::GRAY);
+        page.text(
+            72.0,
+            720.0,
+            18.0,
+            "Mapa minero (prueba)",
+            true,
+            Color::BLACK,
+        );
+        page.text(
+            72.0,
+            700.0,
+            10.0,
+            "1:25.000 · 2026-11-11",
+            false,
+            Color::GRAY,
+        );
         page.image(vec![0xFF, 0xD8, 0xFF, 0xD9], 4, 2, 72.0, 72.0, 300.0, 150.0);
 
         let bytes = page.finish();

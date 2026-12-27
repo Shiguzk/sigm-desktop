@@ -4171,7 +4171,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sigm-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "earcutr",
  "eframe",
@@ -4188,14 +4188,14 @@ dependencies = [
 
 [[package]]
 name = "sigm-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sigm-data"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "directories",
  "rusqlite",
@@ -4207,14 +4207,14 @@ dependencies = [
 
 [[package]]
 name = "sigm-map"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "sigm-core",
 ]
 
 [[package]]
 name = "sigm-sources"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "reqwest",
  "serde",

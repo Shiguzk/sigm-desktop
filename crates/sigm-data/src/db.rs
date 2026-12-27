@@ -342,8 +342,7 @@ impl Db {
         if layer_ids.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let placeholders = std::iter::repeat("?")
-            .take(layer_ids.len())
+        let placeholders = std::iter::repeat_n("?", layer_ids.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(

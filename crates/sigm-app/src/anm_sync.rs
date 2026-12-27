@@ -376,7 +376,7 @@ impl LayerSource for AnmClient {
         def: &AnmLayerDef,
         progress: &mut dyn FnMut(AnmProgress),
     ) -> Result<GeoCollection, AnmError> {
-        self.fetch_layer(def, |item| progress(item))
+        self.fetch_layer(def, progress)
     }
 }
 
@@ -481,12 +481,11 @@ fn emit(tx: Option<&Sender<SyncEvent>>, event: SyncEvent) {
 
 fn fail_layer(db: &Db, def: &AnmLayerDef, message: &str) -> bool {
     let mut attempted_at = now_iso();
-    if let Ok(Some(previous)) = db.layer_sync(def.id) {
-        if previous.last_attempt_at.as_deref() == Some(attempted_at.as_str()) {
-            if let Some(millis) = parse_iso_utc_millis(&attempted_at) {
-                attempted_at = unix_millis_to_iso_datetime(millis + 1000);
-            }
-        }
+    if let Ok(Some(previous)) = db.layer_sync(def.id)
+        && previous.last_attempt_at.as_deref() == Some(attempted_at.as_str())
+        && let Some(millis) = parse_iso_utc_millis(&attempted_at)
+    {
+        attempted_at = unix_millis_to_iso_datetime(millis + 1000);
     }
     let _ = db.record_layer_failure(def.id, BASE_URL, &attempted_at, message);
     db.layer_sync(def.id)
@@ -676,10 +675,9 @@ pub fn run_sync(
                 if let Some(old) = previous
                     .as_ref()
                     .and_then(|state| state.data_file.as_deref())
+                    && old != data_file
                 {
-                    if old != data_file {
-                        store.remove_version_file(old);
-                    }
+                    store.remove_version_file(old);
                 }
                 summary.updated += 1;
                 summary.total_features += count as u64;
