@@ -333,7 +333,7 @@ impl SigmApp {
             .ok()
             .flatten()
             .and_then(|slug| BasemapId::from_slug(&slug))
-            .unwrap_or(BasemapId::GoogleHybrid);
+            .unwrap_or(BasemapId::EsriHybrid);
         let coords_format = db
             .get_pref("coordsFormat")
             .ok()

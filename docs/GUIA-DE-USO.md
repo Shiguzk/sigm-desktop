@@ -81,7 +81,7 @@ Los resultados de verificación del instalador se documentan en `docs/INSTALADOR
 ## 3. Primeros pasos
 
 1. Inicie la app con `cargo run -p sigm-app` o con el ejecutable instalado.
-2. El mapa se abre con un mapa base seleccionable desde la barra superior (por ejemplo, `OpenStreetMap`, `Satélite HD`, `Satélite + vías`, `Calles (Google)`, `Satélite detallado`, `Satélite + límites`, `Topográfico` u `Oscuro`).
+2. El mapa se abre con un mapa base seleccionable desde la barra superior, por defecto `Satélite + límites` (Esri Imagery + referencias). Hay 11 mapas base públicos sin clave de API: `Satélite detallado`, `Satélite + límites`, `Calles (Esri)`, `OpenStreetMap`, `Claro` (CARTO Positron), `Voyager` (CARTO), `Topográfico` (Esri World Topo), `OpenTopoMap`, `Relieve` (Esri World Terrain), `NatGeo` y `Oscuro` (CARTO Dark Matter). Los proyectos o preferencias guardados con `google-satellite`, `google-hybrid` o `google-streets` se abren como `esri-imagery`, `esri-hybrid` o `esri-street`.
 3. La barra de **aviso legal** aparece siempre en la parte inferior de la ventana, encima de la barra de estado. No se oculta al cerrar el panel lateral.
 4. En el panel lateral, abra la pestaña **Capas**. Si aún no hay datos, verá la tarjeta **Sin datos locales ANM** con el botón **Descargar Título vigente**.
 5. En **Capas ANM (Local)** use:
@@ -448,6 +448,6 @@ py -3 scripts\verify_assets.py
 ## 14. Licencia y datos
 
 - **Código:** los archivos fuente de este repositorio están bajo licencia MIT (ver `LICENSE`), Copyright © 2026 Shiguzk.
-- **Datos y servicios de terceros:** la licencia MIT cubre únicamente el código fuente. No otorga derechos sobre datos, capas, servicios, marcas, teselas, imágenes ni mapas base de la Agencia Nacional de Minería (ANM), IGAC, Google, Esri, OpenStreetMap, CARTO ni otros terceros. Cada proveedor tiene sus propios términos de uso y licencias.
+- **Datos y servicios de terceros:** la licencia MIT cubre únicamente el código fuente. No otorga derechos sobre datos, capas, servicios, marcas, teselas, imágenes ni mapas base de la Agencia Nacional de Minería (ANM), IGAC, Esri, National Geographic, OpenStreetMap, OpenTopoMap, CARTO ni otros terceros. Cada proveedor tiene sus propios términos de uso y licencias.
 - **Sin afiliación:** SIGM Desktop es un proyecto independiente sin afiliación con la ANM. Los datos de la ANM se consultan en tiempo de ejecución desde sus servicios públicos; la app no redistribuye datos de la ANM. Los datos de `examples/` son sintéticos y no contienen información minera real.
 - **Uso oficial:** para cualquier efecto oficial, consulte directamente las fuentes originales y las autoridades competentes. El uso de los servicios de terceros consultados por la aplicación es responsabilidad del usuario.

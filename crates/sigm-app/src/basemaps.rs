@@ -5,13 +5,16 @@ use walkers::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BasemapId {
-    GoogleSatellite,
-    GoogleHybrid,
-    GoogleStreets,
     EsriImagery,
     EsriHybrid,
+    EsriStreet,
     Osm,
+    CartoLight,
+    CartoVoyager,
     Topo,
+    OpenTopoMap,
+    EsriTerrain,
+    EsriNatGeo,
     Dark,
 }
 
@@ -29,49 +32,7 @@ pub const ESRI_REFERENCE_TILES: &[&str] = &[
     "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
 ];
 
-pub const BASEMAPS: [BasemapDef; 8] = [
-    BasemapDef {
-        id: BasemapId::GoogleSatellite,
-        name: "Satélite HD",
-        hint: "Google · hasta 1 m/píxel",
-        attribution: "Imágenes © Google",
-        tiles: &[
-            "https://mt0.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
-            "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
-            "https://mt2.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
-            "https://mt3.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
-        ],
-        max_zoom: 21,
-        tile_size: 256,
-    },
-    BasemapDef {
-        id: BasemapId::GoogleHybrid,
-        name: "Satélite + vías",
-        hint: "Google · imágenes con etiquetas",
-        attribution: "Imágenes © Google",
-        tiles: &[
-            "https://mt0.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-            "https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-            "https://mt2.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-            "https://mt3.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-        ],
-        max_zoom: 21,
-        tile_size: 256,
-    },
-    BasemapDef {
-        id: BasemapId::GoogleStreets,
-        name: "Calles (Google)",
-        hint: "Google · vial y POI detallados",
-        attribution: "Datos de mapa © Google",
-        tiles: &[
-            "https://mt0.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
-            "https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
-            "https://mt2.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
-            "https://mt3.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
-        ],
-        max_zoom: 21,
-        tile_size: 256,
-    },
+pub const BASEMAPS: [BasemapDef; 11] = [
     BasemapDef {
         id: BasemapId::EsriImagery,
         name: "Satélite detallado",
@@ -95,12 +56,49 @@ pub const BASEMAPS: [BasemapDef; 8] = [
         tile_size: 256,
     },
     BasemapDef {
+        id: BasemapId::EsriStreet,
+        name: "Calles (Esri)",
+        hint: "Esri World Street Map · vial y POI",
+        attribution: "Esri, HERE, Garmin, © OpenStreetMap contributors",
+        tiles: &[
+            "https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        ],
+        max_zoom: 19,
+        tile_size: 256,
+    },
+    BasemapDef {
         id: BasemapId::Osm,
         name: "OpenStreetMap",
         hint: "Colaborativo y actualizado",
         attribution: "© OpenStreetMap contributors",
         tiles: &["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
         max_zoom: 19,
+        tile_size: 256,
+    },
+    BasemapDef {
+        id: BasemapId::CartoLight,
+        name: "Claro",
+        hint: "CARTO Positron · minimalista",
+        attribution: "© CARTO, © OpenStreetMap contributors",
+        tiles: &[
+            "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
+            "https://b.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
+            "https://c.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
+        ],
+        max_zoom: 20,
+        tile_size: 256,
+    },
+    BasemapDef {
+        id: BasemapId::CartoVoyager,
+        name: "Voyager",
+        hint: "CARTO Voyager · calles y POI",
+        attribution: "© CARTO, © OpenStreetMap contributors",
+        tiles: &[
+            "https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+            "https://b.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+            "https://c.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+        ],
+        max_zoom: 20,
         tile_size: 256,
     },
     BasemapDef {
@@ -112,6 +110,37 @@ pub const BASEMAPS: [BasemapDef; 8] = [
             "https://services.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
         ],
         max_zoom: 18,
+        tile_size: 256,
+    },
+    BasemapDef {
+        id: BasemapId::OpenTopoMap,
+        name: "OpenTopoMap",
+        hint: "Topográfico abierto · curvas y senderos",
+        attribution: "Map data © OpenStreetMap contributors, SRTM · estilo © OpenTopoMap (CC-BY-SA)",
+        tiles: &["https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png"],
+        max_zoom: 17,
+        tile_size: 256,
+    },
+    BasemapDef {
+        id: BasemapId::EsriTerrain,
+        name: "Relieve",
+        hint: "Esri World Terrain · base física",
+        attribution: "Esri, USGS, NOAA, NASA, NGA",
+        tiles: &[
+            "https://services.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/{z}/{y}/{x}",
+        ],
+        max_zoom: 13,
+        tile_size: 256,
+    },
+    BasemapDef {
+        id: BasemapId::EsriNatGeo,
+        name: "NatGeo",
+        hint: "Esri NatGeo · estilo National Geographic",
+        attribution: "National Geographic, Esri, Garmin, HERE, USGS, NASA, NOAA",
+        tiles: &[
+            "https://services.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/{z}/{y}/{x}",
+        ],
+        max_zoom: 16,
         tile_size: 256,
     },
     BasemapDef {
@@ -134,7 +163,7 @@ impl BasemapId {
         BASEMAPS
             .iter()
             .find(|def| def.id == self)
-            .expect("basemap definido")
+            .unwrap_or(&BASEMAPS[0])
     }
 
     pub fn label(self) -> &'static str {
@@ -143,22 +172,31 @@ impl BasemapId {
 
     pub fn slug(self) -> &'static str {
         match self {
-            BasemapId::GoogleSatellite => "google-satellite",
-            BasemapId::GoogleHybrid => "google-hybrid",
-            BasemapId::GoogleStreets => "google-streets",
             BasemapId::EsriImagery => "esri-imagery",
             BasemapId::EsriHybrid => "esri-hybrid",
+            BasemapId::EsriStreet => "esri-street",
             BasemapId::Osm => "osm",
+            BasemapId::CartoLight => "carto-light",
+            BasemapId::CartoVoyager => "carto-voyager",
             BasemapId::Topo => "topo",
+            BasemapId::OpenTopoMap => "opentopomap",
+            BasemapId::EsriTerrain => "esri-terrain",
+            BasemapId::EsriNatGeo => "esri-natgeo",
             BasemapId::Dark => "dark",
         }
     }
 
     pub fn from_slug(slug: &str) -> Option<Self> {
+        let canonical = match slug {
+            "google-satellite" => "esri-imagery",
+            "google-hybrid" => "esri-hybrid",
+            "google-streets" => "esri-street",
+            other => other,
+        };
         BASEMAPS
             .iter()
             .map(|def| def.id)
-            .find(|id| id.slug() == slug)
+            .find(|id| id.slug() == canonical)
     }
 }
 
@@ -172,12 +210,14 @@ pub struct XyzSource {
 
 impl TileSource for XyzSource {
     fn tile_url(&self, tile: TileId) -> String {
-        let index = (tile.x as usize + tile.y as usize) % self.def.tiles.len();
+        let tile_index = tile.x as usize + tile.y as usize;
+        let index = tile_index % self.def.tiles.len();
+        let subdomain = ["a", "b", "c"][tile_index % 3];
         self.def.tiles[index]
             .replace("{z}", &tile.zoom.to_string())
             .replace("{x}", &tile.x.to_string())
             .replace("{y}", &tile.y.to_string())
-            .replace("{s}", ["a", "b", "c"][index % 3])
+            .replace("{s}", subdomain)
     }
 
     fn attribution(&self) -> Attribution {
@@ -233,12 +273,14 @@ impl TileSource for TemplateSource {
         if self.tiles.is_empty() {
             return String::new();
         }
-        let index = (tile.x as usize + tile.y as usize) % self.tiles.len();
+        let tile_index = tile.x as usize + tile.y as usize;
+        let index = tile_index % self.tiles.len();
+        let subdomain = ["a", "b", "c"][tile_index % 3];
         self.tiles[index]
             .replace("{z}", &tile.zoom.to_string())
             .replace("{x}", &tile.x.to_string())
             .replace("{y}", &tile.y.to_string())
-            .replace("{s}", ["a", "b", "c"][index % 3])
+            .replace("{s}", subdomain)
     }
 
     fn attribution(&self) -> Attribution {
@@ -262,22 +304,48 @@ impl TileSource for TemplateSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn basemaps_have_unique_ids_and_templates() {
-        let mut ids: Vec<BasemapId> = BASEMAPS.iter().map(|def| def.id).collect();
-        let count = ids.len();
-        ids.sort_by_key(|id| *id as u8);
-        ids.dedup();
-        assert_eq!(ids.len(), count);
-        assert_eq!(count, 8);
+    fn basemaps_have_varied_unique_definitions() {
+        let count = BASEMAPS.len();
+        assert!(
+            count >= 10,
+            "se esperaban al menos 10 mapas base, hay {count}"
+        );
+
+        let ids: HashSet<u8> = BASEMAPS.iter().map(|def| def.id as u8).collect();
+        assert_eq!(ids.len(), count, "hay ids de mapa base duplicados");
+
+        let slugs: HashSet<&str> = BASEMAPS.iter().map(|def| def.id.slug()).collect();
+        assert_eq!(slugs.len(), count, "hay slugs de mapa base duplicados");
+
         for def in &BASEMAPS {
-            assert!(def.tiles.iter().all(|t| t.contains("{z}")));
             assert!(
-                def.tiles
-                    .iter()
-                    .all(|t| t.contains("{x}") && t.contains("{y}"))
+                !def.attribution.trim().is_empty(),
+                "{} no tiene atribución",
+                def.name
             );
+            assert!(def.max_zoom > 0, "{} no define max_zoom", def.name);
+            assert!(!def.tiles.is_empty(), "{} no define teselas", def.name);
+            for tile in def.tiles {
+                assert!(
+                    tile.starts_with("https://"),
+                    "{} usa una URL sin https: {tile}",
+                    def.name
+                );
+                assert!(
+                    !tile.to_ascii_lowercase().contains("google"),
+                    "{} aún usa Google: {tile}",
+                    def.name
+                );
+                assert!(tile.contains("{z}"), "{} sin {{z}}: {tile}", def.name);
+                assert!(
+                    tile.contains("{x}") && tile.contains("{y}"),
+                    "{} sin {{x}}/{{y}}: {tile}",
+                    def.name
+                );
+            }
         }
     }
 
@@ -291,6 +359,79 @@ mod tests {
         assert_eq!(
             url,
             "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/7/5/3"
+        );
+    }
+
+    #[test]
+    fn new_basemaps_generate_expected_urls() {
+        assert_eq!(
+            source(BasemapId::EsriStreet).tile_url(TileId {
+                x: 3,
+                y: 5,
+                zoom: 7,
+            }),
+            "https://services.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/7/5/3"
+        );
+        assert_eq!(
+            source(BasemapId::CartoLight).tile_url(TileId {
+                x: 3,
+                y: 5,
+                zoom: 7,
+            }),
+            "https://c.basemaps.cartocdn.com/light_all/7/3/5.png"
+        );
+        assert_eq!(
+            source(BasemapId::CartoVoyager).tile_url(TileId {
+                x: 3,
+                y: 5,
+                zoom: 7,
+            }),
+            "https://c.basemaps.cartocdn.com/rastertiles/voyager/7/3/5.png"
+        );
+        assert_eq!(
+            source(BasemapId::EsriNatGeo).tile_url(TileId {
+                x: 3,
+                y: 5,
+                zoom: 7,
+            }),
+            "https://services.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/7/5/3"
+        );
+        assert_eq!(
+            source(BasemapId::EsriTerrain).tile_url(TileId {
+                x: 3,
+                y: 5,
+                zoom: 7,
+            }),
+            "https://services.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/7/5/3"
+        );
+    }
+
+    #[test]
+    fn open_topo_map_replaces_subdomain() {
+        let source = source(BasemapId::OpenTopoMap);
+        assert_eq!(
+            source.tile_url(TileId {
+                x: 0,
+                y: 0,
+                zoom: 5,
+            }),
+            "https://a.tile.opentopomap.org/5/0/0.png"
+        );
+        assert_eq!(
+            source.tile_url(TileId {
+                x: 1,
+                y: 0,
+                zoom: 5,
+            }),
+            "https://b.tile.opentopomap.org/5/1/0.png"
+        );
+        assert_eq!(
+            source.tile_url(TileId {
+                x: 1,
+                y: 1,
+                zoom: 5,
+            }),
+            "https://c.tile.opentopomap.org/5/1/1.png"
         );
     }
 
@@ -313,5 +454,21 @@ mod tests {
             assert_eq!(BasemapId::from_slug(def.id.slug()), Some(def.id));
         }
         assert_eq!(BasemapId::from_slug("nope"), None);
+    }
+
+    #[test]
+    fn legacy_google_slugs_map_to_esri_equivalents() {
+        assert_eq!(
+            BasemapId::from_slug("google-satellite"),
+            Some(BasemapId::EsriImagery)
+        );
+        assert_eq!(
+            BasemapId::from_slug("google-hybrid"),
+            Some(BasemapId::EsriHybrid)
+        );
+        assert_eq!(
+            BasemapId::from_slug("google-streets"),
+            Some(BasemapId::EsriStreet)
+        );
     }
 }

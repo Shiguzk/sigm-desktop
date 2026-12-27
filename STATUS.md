@@ -9,6 +9,7 @@
 - Estabilización 0.6.x (fases 0–7) integrada en `main`: geometrías con agujeros y selección, caché ArcGIS completa/parcial recuperable, precisión geodésica delimitada (área con garantía solo con extensión ≤ 1° en lat y lng sin cruzar el antimeridiano; fuera de dominio es estimación sin garantía), validación estricta de GeoJSON, SQLite con versión real e integridad verificable, recuperación de archivos y hash SHA-256 con compatibilidad FNV-1a legada, CI/instalador y pie legal completo en exportaciones.
 - Verificación de la estabilización (2026-12-27): `cargo fmt --all -- --check` OK, `cargo clippy --workspace --all-targets --all-features -- -D warnings` sin warnings y `cargo test --workspace --locked` con **183 pruebas OK, 0 fallos, 5 ignoradas**. Detalle en [`docs/VERIFICACION-ESTABILIZACION-0.6.x.md`](docs/VERIFICACION-ESTABILIZACION-0.6.x.md) y cambios en [`docs/NOTAS-ESTABILIZACION-0.6.x.md`](docs/NOTAS-ESTABILIZACION-0.6.x.md).
 - Sin dependencias Cargo nuevas; `Cargo.toml` y `Cargo.lock` conservan la versión `0.6.0`.
+- Mapas base (2026-12-27, rama `feat/basemaps`): 11 mapas públicos sin clave de API en `crates/sigm-app/src/basemaps.rs` (Esri Imagery, Esri Hybrid, Esri Street, OpenStreetMap, CARTO Claro, CARTO Voyager, Esri Topo, OpenTopoMap, Esri Terrain, Esri NatGeo y CARTO Oscuro). Se retiraron los endpoints no oficiales de Google; los slugs `google-satellite`, `google-hybrid` y `google-streets` se remapean a Esri. Mapa por defecto: `EsriHybrid`.
 
 ## Base 0.6.0 (historial inmediato)
 

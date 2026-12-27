@@ -34,7 +34,7 @@ Los datos de ejemplo de [`examples/demo/demo_data.json`](examples/demo/demo_data
 
 ## Funcionalidades
 
-- **Mapa nativo** con `egui`/`eframe` y `walkers`, con 8 mapas base (Google Satélite HD, híbrido, calles; Esri World Imagery y Topográfico; OpenStreetMap; CARTO oscuro).
+- **Mapa nativo** con `egui`/`eframe` y `walkers`, con 11 mapas base públicos sin clave de API: Esri World Imagery, Esri Imagery + referencias, Esri World Street Map, OpenStreetMap, CARTO Claro (Positron), CARTO Voyager, Esri World Topo, OpenTopoMap, Esri World Terrain, Esri NatGeo y CARTO oscuro (Dark Matter). Los slugs antiguos `google-satellite`, `google-hybrid` y `google-streets` se remapean a sus equivalentes Esri.
 - **Datos locales de la ANM en SQLite** (`rusqlite` embebido): sincronización asíncrona de capas públicas con progreso y caché GeoJSON, búsqueda de texto completo con FTS5 y consultas por extensión geográfica.
 - **Capas SIGM en línea** mediante servicios ArcGIS REST de la ANM (`General_Base`, `Exclusive_Restriction`, `Cuadricula`, `Celda`) con estilos, opacidad y orden de dibujo.
 - **Herramientas de mapa**: medición de distancia y área geodésica, dibujo de puntos, líneas y polígonos, captura de coordenadas en formato decimal, DMS o CTM12 (EPSG:9377), y *snap* configurable a vértices y bordes.
@@ -121,7 +121,7 @@ Ninguna variable es obligatoria. Ver [`.env.example`](.env.example):
 
 ## Datos, servicios y marcas
 
-- Los datos, capas, servicios y marcas de la **Agencia Nacional de Minería (ANM)** y de los proveedores de mapas base (Google, Esri, OpenStreetMap, CARTO, entre otros) pertenecen a sus respectivos titulares y se rigen por sus propios términos de uso.
+- Los datos, capas, servicios y marcas de la **Agencia Nacional de Minería (ANM)** y de los proveedores de mapas base (Esri, National Geographic, OpenStreetMap, OpenTopoMap, CARTO, entre otros) pertenecen a sus respectivos titulares y se rigen por sus propios términos de uso.
 - La licencia MIT de este repositorio cubre únicamente el código fuente aquí publicado. No otorga derechos sobre datos, teselas, imágenes ni servicios de terceros.
 - El uso que hagas de los servicios de terceros consultados por la aplicación es tu responsabilidad.
 
