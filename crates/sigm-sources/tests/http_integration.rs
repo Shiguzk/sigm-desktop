@@ -447,12 +447,11 @@ fn arcgis_partial_query_preserves_complete_cache_and_dates_then_total_outage_rec
     assert_eq!(complete.layers.len(), 4);
 
     let mut raw = read_cache_json(&dir);
-    let original_saved_at = raw["saved_at"].as_str().expect("saved_at").to_string();
-    let original_complete_at = raw["last_complete_at"]
-        .as_str()
-        .expect("last_complete_at")
-        .to_string();
-    let old_date = "2020-01-01T00:00:00Z";
+    let original_saved_at = "2020-01-02T03:04:05Z";
+    let original_complete_at = "2020-01-01T00:00:00Z";
+    let old_date = "2019-12-31T10:00:00Z";
+    raw["saved_at"] = json!(original_saved_at);
+    raw["last_complete_at"] = json!(original_complete_at);
     raw["services"]["General_Base"]["saved_at"] = json!(old_date);
     for layer in raw["services"]["General_Base"]["layers"]
         .as_array_mut()
@@ -485,6 +484,11 @@ fn arcgis_partial_query_preserves_complete_cache_and_dates_then_total_outage_rec
     assert_eq!(partial.failed_services, 1);
     assert_eq!(partial.cached_services, 1);
     assert_eq!(partial.layers.len(), 4);
+    assert_eq!(partial.saved_at.as_deref(), Some(original_saved_at));
+    assert_eq!(
+        partial.last_complete_at.as_deref(),
+        Some(original_complete_at)
+    );
     let preserved = partial
         .layers
         .iter()
@@ -510,13 +514,10 @@ fn arcgis_partial_query_preserves_complete_cache_and_dates_then_total_outage_rec
     );
 
     let after_partial = read_cache_json(&dir);
-    assert_eq!(
-        after_partial["saved_at"].as_str(),
-        Some(original_saved_at.as_str())
-    );
+    assert_eq!(after_partial["saved_at"].as_str(), Some(original_saved_at));
     assert_eq!(
         after_partial["last_complete_at"].as_str(),
-        Some(original_complete_at.as_str())
+        Some(original_complete_at)
     );
     assert_eq!(
         after_partial["services"]["General_Base"]["saved_at"].as_str(),
@@ -526,6 +527,38 @@ fn arcgis_partial_query_preserves_complete_cache_and_dates_then_total_outage_rec
         after_partial["services"]["General_Base"]["layers"][0]["synced_at"].as_str(),
         Some(old_date)
     );
+
+    let memory_outage = second.fetch_catalog_with_status(false);
+    assert_eq!(memory_outage.state, CatalogState::CachePartial);
+    assert_eq!(memory_outage.source, CatalogSource::Cache);
+    assert!(!memory_outage.complete);
+    assert_eq!(memory_outage.saved_at.as_deref(), Some(original_saved_at));
+    assert_eq!(
+        memory_outage.last_complete_at.as_deref(),
+        Some(original_complete_at)
+    );
+    assert_eq!(memory_outage.layers.len(), 4);
+    let memory_general = memory_outage
+        .services
+        .iter()
+        .find(|status| status.service_id == "General_Base")
+        .expect("General_Base en memoria");
+    assert_eq!(memory_general.origin, ServiceOrigin::Cache);
+    assert_eq!(memory_general.updated_at.as_deref(), Some(old_date));
+    for status in memory_outage
+        .services
+        .iter()
+        .filter(|status| status.service_id != "General_Base")
+    {
+        let live_status = partial
+            .services
+            .iter()
+            .find(|live| live.service_id == status.service_id)
+            .expect("servicio en parcial");
+        assert_eq!(status.origin, ServiceOrigin::Cache);
+        assert_eq!(status.updated_at, live_status.updated_at);
+        assert_ne!(status.updated_at.as_deref(), Some(original_saved_at));
+    }
 
     let down = MockServer::start(|_line: &str| Reply::status(500, "caido"));
     let restarted = ArcgisClient::with_config(&dir, Some(&down.url()), Duration::from_secs(1))
@@ -537,8 +570,11 @@ fn arcgis_partial_query_preserves_complete_cache_and_dates_then_total_outage_rec
     assert_eq!(outage.failed_services, 4);
     assert_eq!(outage.cached_services, 4);
     assert_eq!(outage.layers.len(), 4);
-    assert_eq!(outage.saved_at, Some(original_saved_at));
-    assert_eq!(outage.last_complete_at, Some(original_complete_at));
+    assert_eq!(outage.saved_at.as_deref(), Some(original_saved_at));
+    assert_eq!(
+        outage.last_complete_at.as_deref(),
+        Some(original_complete_at)
+    );
     let cached_general = outage
         .layers
         .iter()
@@ -731,5 +767,151 @@ fn arcgis_memory_cache_is_reported_as_cache_not_fresh_complete() {
             .iter()
             .all(|status| status.origin == ServiceOrigin::Cache)
     );
+    assert_eq!(second.services.len(), first.services.len());
+    for status in &second.services {
+        let live = first
+            .services
+            .iter()
+            .find(|item| item.service_id == status.service_id)
+            .expect("servicio en vivo");
+        assert_eq!(status.updated_at, live.updated_at);
+        assert_eq!(status.updated_at, first.saved_at);
+    }
+    assert_eq!(read_cache_json(&dir)["saved_at"], json!(first.saved_at));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_memory_cache_after_partial_keeps_real_catalog_and_per_service_dates() {
+    let dir = temp_dir("arcgis-memory-partial");
+    let live_server = MockServer::start(|line: &str| {
+        Reply::ok(arcgis_named_service_json(
+            "Capa",
+            service_in_request(line),
+            1,
+        ))
+    });
+    let first = ArcgisClient::with_config(&dir, Some(&live_server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let complete = first.fetch_catalog_with_status(true);
+    assert_eq!(complete.state, CatalogState::LiveComplete);
+
+    let catalog_date = "2020-01-02T03:04:05Z";
+    let complete_date = "2020-01-01T00:00:00Z";
+    let general_old_date = "2019-12-31T10:00:00Z";
+    let mut raw = read_cache_json(&dir);
+    raw["saved_at"] = json!(catalog_date);
+    raw["last_complete_at"] = json!(complete_date);
+    raw["services"]["General_Base"]["saved_at"] = json!(general_old_date);
+    for layer in raw["services"]["General_Base"]["layers"]
+        .as_array_mut()
+        .expect("layers")
+    {
+        layer["synced_at"] = json!(general_old_date);
+    }
+    for layer in raw["layers"].as_array_mut().expect("layers") {
+        if layer["service_id"] == "General_Base" {
+            layer["synced_at"] = json!(general_old_date);
+        }
+    }
+    write_cache_json(&dir, &raw);
+
+    let partial_server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        if service == "General_Base" {
+            Reply::status(500, "caido")
+        } else {
+            Reply::ok(arcgis_named_service_json("Nueva", service, 2))
+        }
+    });
+    let client =
+        ArcgisClient::with_config(&dir, Some(&partial_server.url()), Duration::from_secs(1))
+            .expect("cliente");
+    let partial = client.fetch_catalog_with_status(true);
+    assert_eq!(partial.state, CatalogState::LivePartial);
+    assert_eq!(partial.saved_at.as_deref(), Some(catalog_date));
+    assert_eq!(partial.last_complete_at.as_deref(), Some(complete_date));
+
+    let memory = client.fetch_catalog_with_status(false);
+    assert_eq!(memory.state, CatalogState::CachePartial);
+    assert_eq!(memory.source, CatalogSource::Cache);
+    assert!(!memory.complete);
+    assert_eq!(memory.failed_services, 1);
+    assert_eq!(memory.cached_services, partial.cached_services);
+    assert_eq!(memory.saved_at.as_deref(), Some(catalog_date));
+    assert_eq!(memory.last_complete_at.as_deref(), Some(complete_date));
+    assert_eq!(memory.services.len(), partial.services.len());
+    for status in &memory.services {
+        let expected = partial
+            .services
+            .iter()
+            .find(|item| item.service_id == status.service_id)
+            .expect("servicio en parcial");
+        assert_eq!(status.origin, ServiceOrigin::Cache);
+        assert_eq!(status.updated_at, expected.updated_at);
+        assert_eq!(status.layer_count, expected.layer_count);
+    }
+    let general = memory
+        .services
+        .iter()
+        .find(|status| status.service_id == "General_Base")
+        .expect("General_Base");
+    assert_eq!(general.updated_at.as_deref(), Some(general_old_date));
+    assert!(
+        memory
+            .services
+            .iter()
+            .filter(|status| status.service_id != "General_Base")
+            .all(|status| status.updated_at.as_deref() != Some(catalog_date))
+    );
+    let stored = read_cache_json(&dir);
+    assert_eq!(stored["saved_at"].as_str(), Some(catalog_date));
+    assert_eq!(stored["last_complete_at"].as_str(), Some(complete_date));
+    assert_eq!(
+        stored["services"]["General_Base"]["saved_at"].as_str(),
+        Some(general_old_date)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_memory_cache_partial_without_previous_cache_keeps_partial_saved_at() {
+    let dir = temp_dir("arcgis-memory-partial-only");
+    let server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        if service == "Exclusive_Restriction" {
+            Reply::status(500, "caido")
+        } else {
+            Reply::ok(arcgis_named_service_json("Capa", service, 1))
+        }
+    });
+    let client = ArcgisClient::with_config(&dir, Some(&server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let partial = client.fetch_catalog_with_status(true);
+    assert_eq!(partial.state, CatalogState::LivePartial);
+    assert!(!partial.complete);
+    let saved_at = partial.saved_at.clone().expect("saved_at parcial");
+    assert!(!saved_at.is_empty());
+    assert!(partial.last_complete_at.is_none());
+    let stored = read_cache_json(&dir);
+    assert_eq!(stored["saved_at"].as_str(), Some(saved_at.as_str()));
+    assert!(stored["last_complete_at"].is_null());
+
+    let memory = client.fetch_catalog_with_status(false);
+    assert_eq!(memory.state, CatalogState::CachePartial);
+    assert_eq!(memory.source, CatalogSource::Cache);
+    assert!(!memory.complete);
+    assert_eq!(memory.saved_at.as_deref(), Some(saved_at.as_str()));
+    assert!(memory.last_complete_at.is_none());
+    assert_eq!(memory.layers.len(), 3);
+    for status in &memory.services {
+        if status.service_id == "Exclusive_Restriction" {
+            assert_eq!(status.origin, ServiceOrigin::Unavailable);
+            assert!(status.updated_at.is_none());
+        } else {
+            assert_eq!(status.origin, ServiceOrigin::Cache);
+            assert_eq!(status.updated_at.as_deref(), Some(saved_at.as_str()));
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

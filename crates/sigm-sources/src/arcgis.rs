@@ -262,6 +262,9 @@ pub enum ServiceOrigin {
 pub struct ServiceCatalogStatus {
     pub service_id: String,
     pub origin: ServiceOrigin,
+    /// Fecha real de los datos de este servicio: la consulta en vivo que los
+    /// obtuvo o la entrada de caché que los conserva. Nunca se reescribe con la
+    /// hora de una consulta parcial que no actualizó el servicio.
     pub updated_at: Option<String>,
     pub layer_count: usize,
 }
@@ -271,10 +274,18 @@ pub struct CatalogOutcome {
     pub layers: Vec<ArcgisLayerMeta>,
     pub source: CatalogSource,
     pub state: CatalogState,
+    /// Fecha real del catálogo guardado que respalda estas capas. En
+    /// `LiveComplete` es la hora de la consulta. En `LivePartial` es la hora
+    /// de la consulta solo si no había caché previa; si existía, conserva la
+    /// fecha del catálogo anterior porque la parcial no reemplaza esa caché. En
+    /// `CacheComplete`/`CachePartial` coincide con la fecha del archivo o de la
+    /// entrada en memoria, nunca con la hora de una consulta parcial.
     pub saved_at: Option<String>,
     pub failed_services: usize,
     pub cached_services: usize,
     pub complete: bool,
+    /// Fecha de la última consulta en vivo completa (todos los servicios
+    /// respondieron); las consultas parciales no la modifican.
     pub last_complete_at: Option<String>,
     pub services: Vec<ServiceCatalogStatus>,
 }
@@ -517,7 +528,7 @@ impl ArcgisClient {
                 layers,
                 source: CatalogSource::Live,
                 state: CatalogState::LivePartial,
-                saved_at: Some(synced_at),
+                saved_at: Some(file_saved_at),
                 failed_services: failed,
                 cached_services,
                 complete: false,
@@ -838,6 +849,10 @@ impl ArcgisClient {
     }
 }
 
+/// Convierte un outcome guardado en memoria en uno servido como caché sin
+/// alterar fechas: `saved_at`, `last_complete_at` y `services[].updated_at`
+/// ya representan los datos reales guardados, no la hora de la consulta de
+/// lectura.
 fn memory_cache_outcome(cached: &CatalogOutcome) -> CatalogOutcome {
     let mut outcome = cached.clone();
     outcome.source = CatalogSource::Cache;
