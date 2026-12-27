@@ -91,6 +91,8 @@ arcgis_client=ok
   - `Instalador Windows x64`: 5m36s. Compiló el release, construyó el instalador con Inno Setup y ejecutó en el runner **Windows x64 limpio** `scripts\test_installer.ps1`: **PASS** con instalación silenciosa, verificación de archivos y hash, `--self-check` (`status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok`), smoke GUI con `smoke.png` de 779 558 bytes, desinstalación silenciosa y sin accesos directos residuales. No se usó el fallback `-SkipGui`.
   - Artefacto subido: `SIGM-Desktop-0.6.0-setup-x64` (instalador 9 152 354 bytes, SHA-256 `4a7843b340176f2ecd7748e3c18f92b13740182810bb98fa711d1210329a695b`; exe instalado SHA-256 `f18beea24ab30dbb8dc25a7bb3395225af04f92d9addf691120950ccd282daab`, distinto al build local por diferencias de toolchain/entorno del runner).
 
+- **Run 52058573247** (`workflow_dispatch` sobre main, commit `024b2b6`): **success**. Job `Test (Windows x64)` OK y job `Instalador Windows x64` (3m19s) PASS en runner limpio con GUI (`smoke.png` 779 633 bytes). Artefacto final: 9 150 365 bytes, SHA-256 `1d6aa77dd94fe3b3f57a13e5233cc6d35b84910fb0b3adabbfcff8a57c10071b`; exe instalado SHA-256 `ee130791b450a70584da00133a62b2ccd474491e4b659b3fb4ddfb7a163fcbe5`; descargado y hash verificado.
+
 ### Estado de G6
 
 La prueba en Windows x64 limpio se cumplió en un runner hospedado de GitHub Actions (`windows-latest`), que es una VM Windows x64 limpia. El equipo local no tiene `WindowsSandbox.exe` ni permisos de Hyper-V, por lo que la evidencia limpia proviene del runner; la prueba local de perfil limpio también pasó (ver `docs/INSTALADOR-VERIFICACION.md`). Las 5 pruebas `#[ignore]` (live ANM/ArcGIS y `seed_demo_fixture`) siguen sin ejecutarse por diseño.

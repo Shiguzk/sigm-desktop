@@ -34,7 +34,8 @@ Versión 0.6.0 de SIGM Desktop: aplicación nativa de escritorio en Rust (5 crat
 - `cargo clippy --workspace --all-targets -- -D warnings`: sin warnings.
 - `cargo build --release --workspace --locked`: OK.
 - Instalador local: instalación silenciosa, `--self-check` (`status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok`), apertura GUI, desinstalación limpia y sin accesos directos residuales (`docs/INSTALADOR-VERIFICACION.md`).
-- Prueba del instalador en Windows x64 limpio (GitHub Actions `windows-latest`) y CI en verde: evidencia en `docs/VERIFICACION-0.6.0.md`.
+- Prueba del instalador en Windows x64 limpio (GitHub Actions `windows-latest`, run `52058573247`) y CI en verde: evidencia en `docs/VERIFICACION-0.6.0.md`.
+- Instalador publicado: `SIGM-Desktop-0.6.0-setup-x64.exe`, 9 150 365 bytes, SHA-256 `1d6aa77dd94fe3b3f57a13e5233cc6d35b84910fb0b3adabbfcff8a57c10071b` (artefacto del job CI probado en runner Windows x64 limpio).
 - Capturas: `py -3 scripts/verify_assets.py` → `assets OK`.
 
 ## Límites conocidos

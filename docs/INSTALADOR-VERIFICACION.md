@@ -118,3 +118,10 @@ El instalador y el exe no están firmados; SmartScreen puede advertir.
 - **Resultado:** **PASS** — instalación silenciosa, archivos instalados + hash, `--self-check` (`status=ok`, `version=0.6.0`, `schema=2`, `legal_notice=ok`), smoke GUI con `smoke.png` de 779 558 bytes, desinstalación silenciosa y sin accesos directos residuales.
 - **Diferencia de hash:** el instalador del runner difiere del build local porque el entorno/toolchain de compilación y el empaquetado pueden variar; ambos construyen el mismo código y pasan `test_installer.ps1`.
 - **Limitación local:** en el equipo de desarrollo no existe `C:\Windows\System32\WindowsSandbox.exe` ni permisos de Hyper-V; la evidencia de Windows x64 limpio es la del runner hospedado.
+
+
+## Run final de CI (commit 024b2b6)
+
+- **Run:** CI `52058573247` (`workflow_dispatch` sobre main, commit `024b2b6`), job `Instalador Windows x64` 3m19s, conclusión **success**.
+- **Prueba en runner limpio:** PASS con smoke GUI (`smoke.png` 779 633 bytes), sin fallback `-SkipGui`.
+- **Artefacto final descargado y verificado:** `SIGM-Desktop-0.6.0-setup-x64.exe` (9 150 365 bytes, SHA-256 `1d6aa77dd94fe3b3f57a13e5233cc6d35b84910fb0b3adabbfcff8a57c10071b`, `SHA256SUMS.txt` coincide); exe instalado SHA-256 `ee130791b450a70584da00133a62b2ccd474491e4b659b3fb4ddfb7a163fcbe5`.
