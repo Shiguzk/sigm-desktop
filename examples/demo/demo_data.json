@@ -1,0 +1,154 @@
+{
+  "titulo-vigente": [
+    {
+      "id": "EJEMPLO-001",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -74.12,
+              4.58
+            ],
+            [
+              -74.06,
+              4.58
+            ],
+            [
+              -74.06,
+              4.64
+            ],
+            [
+              -74.12,
+              4.64
+            ],
+            [
+              -74.12,
+              4.58
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "CODIGO_EXPEDIENTE": "EJEMPLO-001",
+        "SOLICITANTES_O_TITULARES": "Titular Ejemplo Uno",
+        "MODALIDAD": "Ejemplo sintetico",
+        "TITULO_ESTADO": "Vigente (ejemplo)",
+        "CLASIFICACION_MINERIA": "Ejemplo",
+        "ETAPA": "Ejemplo",
+        "MINERALES": "Ejemplo",
+        "AREA_HA": "3950.0"
+      }
+    },
+    {
+      "id": "EJEMPLO-002",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -74.1,
+              4.55
+            ],
+            [
+              -74.05,
+              4.55
+            ],
+            [
+              -74.05,
+              4.6
+            ],
+            [
+              -74.1,
+              4.6
+            ],
+            [
+              -74.1,
+              4.55
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "CODIGO_EXPEDIENTE": "EJEMPLO-002",
+        "SOLICITANTES_O_TITULARES": "Titular Ejemplo Dos",
+        "MODALIDAD": "Ejemplo sintetico",
+        "TITULO_ESTADO": "Vigente (ejemplo)",
+        "AREA_HA": "2600.0"
+      }
+    }
+  ],
+  "departamento": [
+    {
+      "id": "DEP-EJEMPLO-99",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -74.25,
+              4.45
+            ],
+            [
+              -73.95,
+              4.45
+            ],
+            [
+              -73.95,
+              4.75
+            ],
+            [
+              -74.25,
+              4.75
+            ],
+            [
+              -74.25,
+              4.45
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "NOMBRE": "Departamento Ejemplo",
+        "COD_DPTO": "99"
+      }
+    }
+  ],
+  "municipio": [
+    {
+      "id": "MUN-EJEMPLO-99001",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -74.2,
+              4.5
+            ],
+            [
+              -74,
+              4.5
+            ],
+            [
+              -74,
+              4.7
+            ],
+            [
+              -74.2,
+              4.7
+            ],
+            [
+              -74.2,
+              4.5
+            ]
+          ]
+        ]
+      },
+      "properties": {
+        "NOMBRE": "Municipio Ejemplo",
+        "COD_DPTO": "99",
+        "COD_MPIO": "99001"
+      }
+    }
+  ]
+}

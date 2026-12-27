@@ -20,6 +20,16 @@ El objetivo es doble: practicar Rust y arquitectura de software construyendo una
 
 Detalle de funcionalidades, verificación y límites en [`STATUS.md`](STATUS.md).
 
+## Guía de uso
+
+La guía completa de instalación, capas, coordenadas, mediciones, exportación, proyectos y solución de problemas está en [`docs/GUIA-DE-USO.md`](docs/GUIA-DE-USO.md).
+
+## Proyecto de ejemplo
+
+En [`examples/proyecto-ejemplo.json`](examples/proyecto-ejemplo.json) hay un proyecto sintético de ejemplo centrado en Bogotá (mapa base OSM, capas `titulo-vigente`, `departamento` y `municipio`, formato de coordenadas CTM12). Para abrirlo, use **Proyectos > Importar proyecto (.json)** en la app o inicie con la variable `SIGM_OPEN_PROJECT` apuntando al archivo.
+
+Los datos de ejemplo de [`examples/demo/demo_data.json`](examples/demo/demo_data.json) son 100 % sintéticos: no contienen expedientes, titulares ni geometrías reales. Nombres como `Departamento Ejemplo`, `Titular Ejemplo Uno` o expedientes como `EJEMPLO-001` existen solo para probar la app y el contraste de áreas.
+
 ## Funcionalidades
 
 - **Mapa nativo** con `egui`/`eframe` y `walkers`, con 8 mapas base (Google Satélite HD, híbrido, calles; Esri World Imagery y Topográfico; OpenStreetMap; CARTO oscuro).
@@ -84,6 +94,7 @@ Ninguna variable es obligatoria. Ver [`.env.example`](.env.example):
 |---|---|
 | `SIGM_DATA_DIR` | Sobrescribe el directorio de datos local (por defecto se usa el directorio de datos del usuario, `co.sigm.desktop/v0.5`) |
 | `SIGM_SPIKE_BENCH` | Activa el benchmark sintético interno al iniciar |
+| `SIGM_OPEN_PROJECT` | Ruta a un JSON de proyecto para abrir al iniciar (por ejemplo `examples\proyecto-ejemplo.json`) |
 
 ## Documentación
 

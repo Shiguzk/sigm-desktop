@@ -1742,4 +1742,58 @@ mod tests {
             records.len()
         );
     }
+
+    #[test]
+    #[ignore = "genera datos sinteticos de ejemplo para capturas"]
+    fn seed_demo_fixture() {
+        use std::collections::BTreeMap;
+        let dir = PathBuf::from(std::env::var_os("SIGM_DATA_DIR").expect("define SIGM_DATA_DIR"));
+        fs::create_dir_all(&dir).expect("dir");
+        let raw = include_str!("../../../examples/demo/demo_data.json");
+        let parsed: BTreeMap<String, Vec<Value>> = serde_json::from_str(raw).expect("demo json");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("store");
+        for (layer_id, features) in parsed {
+            let def = layer_def(&layer_id).expect("capa demo conocida");
+            let collection: GeoCollection = serde_json::from_value(serde_json::json!({
+                "type": "FeatureCollection",
+                "features": features
+            }))
+            .expect("coleccion demo");
+            validate_collection(&collection).expect("demo valida");
+            let records = records_for(def, &collection, &DpaNames::default());
+            let raw_bytes = serde_json::to_vec(&collection).expect("filas");
+            let version = content_version(&raw_bytes);
+            let file = store
+                .prepare_file(def.id, &version, &raw_bytes)
+                .expect("archivo demo");
+            let now = now_iso();
+            let state = LayerSyncState {
+                layer_id: def.id.to_string(),
+                source: sigm_sources::anm::BASE_URL.to_string(),
+                availability: LayerAvailability::Available,
+                version_id: Some(version),
+                data_file: Some(file),
+                features: records.len() as u64,
+                bytes: raw_bytes.len() as u64,
+                last_attempt_at: Some(now.clone()),
+                last_success_at: Some(now),
+                last_error: None,
+            };
+            db.publish_layer(def.id, &records, &state)
+                .expect("publicar demo");
+        }
+        // DPA sintética para nombres de departamento/municipio
+        let mut dpa = DpaNames::default();
+        for id in ["departamento", "municipio"] {
+            if let Some(collection) = store.load_geojson(&db, id) {
+                dpa.remember(id, &collection);
+            }
+        }
+        let statuses = store.statuses(&db);
+        let synced = statuses.iter().filter(|s| s.synced).count();
+        println!("demo lista en {} con {synced} capas", dir.display());
+        assert!(synced >= 3, "capas demo={synced}");
+    }
 }

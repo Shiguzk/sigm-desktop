@@ -1,62 +1,273 @@
-# SIGM Desktop — Estado de la versión 0.5.0
+# SIGM Desktop — Estado de ejecución
 
-**Actualizado:** 2026-12-26  
-**Versión:** 0.5.0 (Rust nativo)  
-**Estado:** experimental, en desarrollo activo  
-**Plataforma verificada:** Windows x64  
+**Actualizado:** 2026-10-26 (v0.4.1)  
+**Fase:** **M0 cerrada (FPS medido)** · M1 avanzada · **M2 ampliada (datos núcleo + 121 capas de contexto)** · **M4 ampliada (proyectos/escenas, estilo por capa ANM, identificadores de cuadrícula)** · M5 parcial · M6 (importación GPX/KML/KMZ, medidas en el mapa, estilo por figura, mapas base HD, opacidades independientes, cuadrícula visible y snap sobre servicios)  
+**Workspace:** `E:\Dev\sigm-desktop`
 
-## Funcionalidad implementada
+## Estado 0.6.0 (en desarrollo)
 
-| Área | Implementación |
+La versión 0.6.0 está en desarrollo en el workspace Rust (5 crates, edition 2024); todavía no hay release publicado. El contenido inferior de este archivo describe la versión 0.4.1 y se conserva como historial.
+
+| Etapa | Estado | Gate |
+|---|---|---|
+| 0.6.1 Geodesia elipsoidal y aviso legal verificable | Completada (sin smoke UI manual) | Cerrado |
+| 0.6.2 Sincronización atómica y recuperable con estado por capa | Completada | Cerrado |
+| 0.6.3 Pruebas de integración HTTP sin Internet | Completada | Cerrado |
+| 0.6.4 Guía de uso y proyecto de ejemplo | Código y docs completados; verificación local con `cargo test` y fixture `seed_demo_fixture` | G4 verificado en dev; pendiente copia y commit en staging |
+| 0.6.5 Capturas PNG/GIF de la app real | Pendiente de ejecutar capturas | Abierto |
+| 0.6.6 Instalador Windows x64 con CI | Pendiente de probar instalador y CI | Abierto |
+
+- Guía de uso: [`docs/GUIA-DE-USO.md`](docs/GUIA-DE-USO.md).
+- Proyecto sintético de ejemplo: [`examples/proyecto-ejemplo.json`](examples/proyecto-ejemplo.json) y [`examples/demo/demo_data.json`](examples/demo/demo_data.json).
+- Aviso legal literal en interfaz, PDF, exportaciones PNG/JPEG y `README.md`, tomado de `sigm_core::legal::LEGAL_NOTICE`.
+- Licencia MIT solo para el código; datos, servicios y mapas base de terceros quedan fuera.
+
+## Versión 0.4.1
+
+| Cambio | Resultado |
 |---|---|
-| Mapa nativo | Interfaz `egui`/`eframe` con `walkers`; 8 mapas base (Google, Esri, OSM, CARTO) y capa de referencia Esri |
-| Datos ANM locales | Sincronización asíncrona de capas públicas de la ANM a SQLite embebido (`rusqlite`) con caché GeoJSON y progreso |
-| Búsqueda | Búsqueda de texto completo con FTS5 y búsqueda espacial por extensión (`bbox`) |
-| Capas en línea | Servicios ArcGIS REST de la ANM (`General_Base`, `Exclusive_Restriction`, `Cuadricula`, `Celda`) con estilos, opacidad y orden de dibujo |
-| Herramientas | Medición de distancia y área, dibujo de punto/línea/polígono, captura de coordenadas (decimal, DMS, CTM12 EPSG:9377) |
-| Snap | Ajuste configurable a vértices y bordes con tolerancia, filtro por capas y soporte para capas locales y en línea |
-| Persistencia | Proyectos/escenas, preferencias, estilos y visibilidad en SQLite |
-| Exportación | Imagen PNG/JPEG con título y banda de pie |
-| Impresión | Hoja PDF con tamaño de página, orientación, escala, leyenda y capas/dibujos/coordenadas opcionales |
-| Navegación | Paleta de comandos, atajos de teclado, búsqueda de registros e "ir a coordenada" |
-| Histórico | Consulta de releases de Esri Wayback |
+| Capas de contexto | 121 capas de `General_Base`, `Exclusive_Restriction`, `Cuadricula` y `Celda` |
+| Cuadrícula | Corregida: proyección Mercator exacta + `dynamicLayers` |
+| Zonas de minería | Hachurado diagonal rojo sobre las áreas excluibles |
+| Apariencia ANM | Estilo editable por capa: relleno, borde, opacidades y grosor |
+| Identificadores | Interruptor para mostrar u ocultar `CELL_KEY_ID` |
+| Activación por defecto | Cuadrículas y áreas excluibles activas al primer arranque |
+| Snap | Alcanza capas de contexto, incluida la cuadrícula y la celda |
+| Benchmark M0 | FPS medido en reposo, paneo y zoom; historial exportable |
+| Proyectos M4 | Guardar/abrir/exportar la escena completa en SQLite |
+| Preferencias | Persistidas en SQLite con migración desde `localStorage` |
+| Resiliencia | Catálogo en caché en disco y aviso si la ANM no responde |
+| Sin conexión | Imágenes de capas, catálogo y teselas ya vistas quedan en disco |
+| Release | `release/0.4.1/SIGM Desktop-0.4.1-portable.exe`; 0.1.0–0.3.0 intactas |
 
-## Verificación reciente
+Detalle en [`docs/NOTAS-VERSION-0.4.1.md`](docs/NOTAS-VERSION-0.4.1.md).
+
+## Versión 0.3.0
+
+| Cambio | Resultado |
+|---|---|
+| Importar | GPX, KML y KMZ además de CSV y GeoJSON |
+| Medidas en el mapa | Distancia sobre la línea; área y perímetro sobre el polígono |
+| Estilo por figura | Cada medición, dibujo y capa importada tiene su propia apariencia |
+| Mapas base | 8 actuales de alta resolución; retirados históricos y tiempo real |
+| Apariencia | Opacidad de relleno y de borde independientes |
+| Release | `release/0.3.0/SIGM Desktop-0.3.0-portable.exe`; 0.1.0 y 0.2.0 intactas |
+
+Detalle en [`docs/NOTAS-VERSION-0.3.0.md`](docs/NOTAS-VERSION-0.3.0.md).
+
+### Versión 0.2.0
+
+| Cambio | Resultado |
+|---|---|
+| Medir distancia / área | Corregido: el menú ya no se cierra al pulsar la opción |
+| Snap | Incluye dibujos, importadas, mediciones y coordenadas |
+| Exportar | Flujo independiente de impresión (PNG/JPEG 1×–3× con pie) |
+| Apariencia | Color interior, borde, opacidad, grosor y punto por capa |
+| Importar | CSV y GeoJSON reales; formatos falsos retirados |
+| Release | `release/0.2.0/SIGM Desktop-0.2.0-portable.exe` |
+
+Detalle en [`docs/NOTAS-VERSION-0.2.0.md`](docs/NOTAS-VERSION-0.2.0.md).
+
+## Verificado
 
 | Área | Resultado |
 |---|---|
-| Pruebas | `cargo test --workspace --locked`: 53 OK, 0 fallos, 2 ignoradas |
-| Build release | `cargo build --release --workspace --locked`: correcto |
-| Smoke test | El ejecutable release abre la ventana "SIGM Desktop" y responde |
-| Código | Workspace con 5 crates (`sigm-core`, `sigm-data`, `sigm-sources`, `sigm-map`, `sigm-app`) |
+| Entorno | Node 24.20.0 · npm 11.16.0 · Electron 45 · Windows x64 |
+| Build | `npm run typecheck` y `npm run build` sin errores |
+| SQLite | `node:sqlite` 3.53.4 · FTS5 ✓ · R-Tree ✓ · **19.885 registros** (19.877 ANM + 8 demo) |
+| Ventana | `contextIsolation` + `sandbox` + `nodeIntegration: false` + CSP |
+| Mapa | MapLibre 6.15 · 11 mapas base en 3 categorías · canvas y worker OK |
+| Datos ANM | 4/4 capas sincronizadas: 19.877 features en 29,6 s, sin errores |
+| Búsqueda | FTS5 sobre ANM · `oro` = 6.013 coincidencias · filtros del lado servidor |
+| Filtros | 16 estados · 24 modalidades · 73 departamentos distintos |
+| CTM12 | EPSG:9377; origen (-73, 4) → E 5.000.000 / N 2.000.000; round-trip exacto |
+| PMTiles | Lectura local v3 validada: fixture 468 B (1 tesela, 49 B) y Florencia 6,6 MB |
+| Snap | RBush + `nearestPointOnLine`; prueba en smoke: mismo píxel cambia de coordenada al activar ajuste |
+| Impresión | Diálogo 11×17 / 8.5×11 / A4, orientación y escala 1:500–1:12.000.000; hoja a sangre y **leyenda con mediciones, dibujos y coordenadas** verificadas con emulación `@media print` |
+| Portable | `SIGM Desktop.exe` reconstruido: 115.558.737 B (SHA-256 `64C2B26E…`); smoke del portable y UI smoke sobre `release\win-unpacked` OK |
+| Smoke test | API, SQLite, ANM, Wayback, filtros, PMTiles, medición guardada, leyenda de impresión y 5 capturas OK |
 
-Las 2 pruebas ignoradas dependen de servicios en vivo de la ANM/ArcGIS o de una base local sembrada mediante `SIGM_DATA_DIR`.
+## Funcionalidad implementada
 
-## Límites conocidos
+### M1 — Shell y catálogo
 
-- Proyecto experimental en desarrollo: no es todavía una aplicación de producción.
-- No incluye instalador, firma de código ni empaquetado distribuible; por ahora se compila desde la fuente.
-- Solo se verificó en Windows x64.
-- Requiere internet para descargar capas de la ANM, consultar servicios ArcGIS y cargar mapas base; la disponibilidad depende de servicios públicos de terceros.
-- La extensión y calidad de los datos dependen de lo que publique la ANM en sus servicios.
-- Los datos de la ANM y de los mapas base no se redistribuyen con el código.
+- Layout definitivo: toolbar, panel de capas, inspector (Filtros/Resultados/Ficha/Lab), status bar.
+- Catálogo de 20 grupos / 49 capas con conteos, buscador y estados visuales.
+- Búsqueda FTS5 con fallback LIKE, tolerancia básica a tildes y ficha de atributos.
+- Filtros combinables por estado, modalidad, departamento y mineral/titular/expediente.
+  Los filtros se aplican en SQLite sobre todo el catálogo, no solo sobre la página visible.
+- Preferencias persistidas en `localStorage` (`sigm.prefs.v1`): mapa base, fecha, año,
+  release de Wayback, paneles y pestaña del inspector.
+- Barra de estado con SQLite/FTS5/R-Tree, registros ANM, coordenadas, zoom, FPS y versión.
+- Paleta de comandos (Ctrl+K): búsqueda rápida de mapas base, herramientas, vistas y acciones con navegación por teclado.
+- Modal de configuración: estado de base de datos local, botón para abrir directorio de datos en explorador, estado de capas ANM e información del runtime.
 
-## Estructura del workspace
+### M4 — Herramientas (medición, dibujo, coordenadas, exportación e impresión)
 
-| Crate | Rol |
-|---|---|
-| `sigm-core` | Geodesía (Web Mercator, CTM12, distancias y áreas), tipos y utilidades de tiempo |
-| `sigm-data` | Persistencia SQLite local, búsqueda FTS5, proyectos y preferencias |
-| `sigm-sources` | Clientes de servicios ANM/ArcGIS y catálogo de capas |
-| `sigm-map` | Viewport y matemática de mapa |
-| `sigm-app` | Binario `sigm-desktop` con la interfaz y la lógica de aplicación |
+- Medición interactiva: distancia geodésica y área/perímetro en tiempo real con Turf.
+  El botón **Guardar medición** la conserva en **Mis capas**; al cambiar de herramienta se
+  autoguarda si tiene los puntos mínimos.
+- Dibujo interactivo: punto, línea y polígono sobre el mapa, con guardado de figuras y exportación a GeoJSON.
+- **Mis capas**: lista por elemento (mediciones con valor, dibujos y coordenadas con formato
+  activo), con visibilidad individual, eliminar y "ir a coordenada". Contadores por categoría.
+- **Persistencia de trabajo** en `localStorage` (`sigm.work.v1`): mediciones, dibujos,
+  coordenadas y visibilidad de capas sobreviven al reinicio. Verificado en smoke (Distancia 1
+  reaparece tras reiniciar).
+- **Captura de coordenadas**: herramienta dedicada (`Ctrl+K` → "Coordenadas" o botón en toolbar) para:
+  - Capturar coordenadas al hacer clic en el mapa (con soporte de *snapping* a vértices y bordes de capas ANM).
+  - Entrada manual de lat/long con validación de rango.
+  - Selector de formato: Lat/Long decimal (por defecto), DMS o CTM12 (EPSG:9377).
+  - Etiqueta numerada sobre cada punto capturado: `1. lat 4.600000 - long -74.100000`.
+  - Lista de coordenadas capturadas con exportación a CSV/GeoJSON y "ir a coordenada".
+- **Ajuste (Snap) real**: índice espacial RBush construido una sola vez con las 19.877 features;
+  consulta por ventana de 12 px alrededor del cursor, filtro por capas visibles y por capa
+  seleccionada, y modos vértice / borde / ambos con punto más cercano real (`nearestPointOnLine`).
+  Funciona en captura de coordenadas, medición y dibujo, tanto en `mousemove` como en `click`.
+  En el smoke, el mismo píxel devuelve `4.59600, -73.95700` con snap y `4.59047, -73.96610` sin snap.
+- **Impresión configurable**: diálogo previo con diseño (11 × 17 in, 8.5 × 11 in, A4), orientación
+  (vertical/horizontal) y escala (actual o fija de 1:500 a 1:12.000.000). Inyecta `@page` con el
+  tamaño elegido, oculta toda la UI, ajusta el mapa a la página y restaura centro/zoom al cerrar.
+  La hoja impresa incluye mapa a sangre, barra de escala, atribución Esri, etiqueta de escala
+  (`print-only`) y una **leyenda React** (`#sigm-print-legend`) con coordenadas capturadas
+  visibles, mediciones guardadas (distancia/área), medición en curso, dibujos guardados y dibujo
+  en curso. La leyenda se renderiza dentro del mapa, no se inyecta imperativamente en `body`.
+- Exportación de resultados: botones directos en la pestaña Resultados para exportar la consulta a CSV o GeoJSON nativo con selector de archivo de Electron (`dialog.showSaveDialog`).
+
+### M2 — Datos núcleo y mapas base (parcial)
+
+- Ingesta real desde `SIGM/TenureLayers/MapServer`:
+  - Título vigente: 6.253 polígonos.
+  - Solicitud vigente: 8.094 polígonos.
+  - Subcontrato: 324 polígonos.
+  - Frentes ARE: 5.206 puntos.
+- Descarga paginada, simplificación, caché GeoJSON, estado en disco y progreso por capa.
+- Ingesta en SQLite (`anm_records` + `anm_fts`) con IDs estables y centroides para R-Tree.
+- Render de las 4 capas ANM con visibilidad, opacidad, popups y selección.
+- Mapas base actuales: Satelital, Claro, Topográfico, OSM, OpenTopoMap, Oscuro.
+- Mapas base históricos: Esri Wayback (197 releases, 2014-02-20 → 2026-09-24) y
+  Sentinel-2 anual 2016–2025 (EOX cloudless).
+- Mapas base de tiempo real: VIIRS NOAA-20 diario, MODIS Terra diario y GOES-East GeoColor.
+- Controles temporales: slider de releases Wayback, slider de año Sentinel-2 y selector de
+  fecha GIBS con atajos (hoy, ayer, hace 7 días).
+- Persistencia de la selección temporal entre reinicios.
+- PMTiles: lectura validada; render de capas PMTiles y packs departamentales aún pendientes.
+
+## Cambios técnicos relevantes
+
+### Worker de MapLibre en producción
+
+MapLibre 6 deriva el worker de `import.meta.url` y solo lo crea si la URL es `http(s)`. Bajo
+`file://` devolvía `""`, y `new Worker("")` cargaba `index.html` como módulo.
+
+Solución: `electron.vite.config.ts` expone `virtual:maplibre-worker`; `map/worker.ts` crea un
+`Blob` y llama `setWorkerUrl(URL.createObjectURL(blob))`. No se usó `?raw` porque el `#` de la
+ruta rompe la resolución de assets de Vite.
+
+### ANM sin CORS en renderer
+
+`annamineria.anm.gov.co` no envía cabeceras CORS. La descarga y la consulta ArcGIS se ejecutan
+en el proceso principal con `fetch` de Node; el renderer solo recibe GeoJSON/estado por IPC.
+Wayback también se resuelve en main porque su configuración S3 no expone CORS.
+
+### Búsqueda y filtros
+
+- `anm_records` guarda atributos normalizados y centroides; `anm_fts` es FTS5 external-content.
+- `searchTitulos(query, limit, filters)` combina MATCH con cláusulas AND y devuelve el total real.
+- `getFilterOptions()` entrega valores distintos de todo el catálogo para los selectores.
+- El resultado vacío prioriza Título → Solicitud → Subcontrato → Frentes ARE.
+
+### Mapas base temporales
+
+- `map/basemaps.ts` centraliza IDs, categorías, URLs, fechas y atribución.
+- Wayback: `waybackconfig.json` (197 releases), plantilla de tesela `{release}/{z}/{y}/{x}`.
+- Sentinel-2: 2016 usa `s2cloudless_3857`; 2017+ usa `s2cloudless-{año}_3857`.
+- GIBS: URL diaria `.../default/{fecha}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg`.
+- GOES-East: fecha sin hora y `Level7`; responde PNG.
+- VIIRS NOAA-20 se prefiere sobre SNPP porque SNPP tiene vacíos de cobertura.
+
+## Métricas
+
+- Búsqueda FTS de `oro`: **35,9 ms** en el smoke (6.013 coincidencias).
+- Filtro `estado=Activo`: **6.356** coincidencias; `oro + Activo`: **1.650**.
+- Sincronización ANM completa: **29,6 s**, 19.877 features, 23,3 MB de GeoJSON.
+- FPS en reposo con mapa base: **~60 fps** (medición informal del smoke).
+- Generación de espiga sintética: harness listo en **Lab** (10k/50k/100k/250k).
+  La medición formal de FPS bajo carga sigue pendiente.
+
+## Limitaciones conocidas
+
+- La ruta del proyecto contiene `#`; Vite advierte. El workaround del worker evita el fallo,
+  pero se recomienda mover el proyecto a una ruta sin `#`.
+- `npm install` tarda ~7 min; Electron se instaló manualmente con
+  `node node_modules/electron/install.js`.
+- `annamineria.anm.gov.co` no permite CORS en renderer; todo pasa por IPC/main.
+- Esri World Imagery no es cacheable para offline; usar Protomaps/IGAC/Sentinel.
+- El ejecutable portable es unsigned; SmartScreen puede advertir. No hay icono `.ico` propio.
+- El fixture PMTiles es de prueba (z0, cobertura 0–1°). Los packs reales llegan en M2/M3.
+- Preferencias (`sigm.prefs.v1`) y trabajo del usuario (`sigm.work.v1`) en `localStorage`,
+  no en SQLite como preveía el plan. El trabajo no está ligado a un proyecto/escena todavía.
+- El popup/selección al hacer clic en el mapa ya no fuerza zoom 13; los resultados sí vuelan.
+- Con 19.877 features en GeoJSON el primer render nacional tarda unos segundos; PMTiles debe
+  reemplazar este camino para volúmenes mayores.
+- **Fix**: Cambio de basemap mantiene capas ANM superpuestas (`map.moveLayer('basemap', 1)`).
+- **Fix**: Solo se renderiza el basemap seleccionado; no hay precarga de los demás.
+- El portable usa `%APPDATA%\sigm-desktop` (distinto de `%APPDATA%\Electron` en desarrollo).
+  En el primer arranque solo se siembra Título vigente; el resto se descarga con **Sincronizar**.
+- El smoke del portable escribe capturas en su carpeta temporal de extracción, que se borra al
+  salir. Para capturas estables usar `release\win-unpacked\SIGM Desktop.exe` con `-WorkingDirectory`
+  en la raíz del proyecto.
+- El smoke inicial espera 12 s para que carguen los 23 MB de GeoJSON; el arranque real muestra
+  los datos progresivamente.
+- El ajuste (snap) usa una ventana de 12 px y prioriza candidatos por distancia a su bbox; en
+  zoom muy bajo puede haber más de 60 candidatos y se evalúan solo los más cercanos.
+- La escala fija se calcula para la latitud del centro del mapa (Web Mercator). En 1:500–1:2.000
+  el ráster satelital se sobre-amplía (máximo nativo ~z18) y puede verse borroso.
+- La impresión usa 96 dpi CSS; el tamaño físico depende de que el controlador de impresora respete
+  el `@page` elegido. Los diseños disponibles son 11 × 17, 8.5 × 11 y A4.
+- Medir FPS sintético 10k–250k con paneo/zoom automatizado.
+
+## Próximos pasos
+
+1. ~~Rebuild del portable y smoke del ejecutable empaquetado.~~ Verificado: 19.885 registros,
+   4/4 capas, snap, medición guardada, leyenda de impresión y capturas UI; portable final
+   115.558.737 B.
+2. Render de PMTiles (protocolo MapLibre) y primer pack núcleo.
+3. Preferencias en SQLite (migrar de localStorage).
+4. Pack builder (tippecanoe/Docker) para paquetes departamentales offline.
+5. ~~Mejora del snap a bordes (punto más cercano real en geometría).~~ Implementado con RBush +
+   `nearestPointOnLine` y verificado en smoke.
+6. ~~Plantillas de impresión oficiales (A3/A4/Letter) con leyenda y escala.~~ Implementado:
+   11 × 17, 8.5 × 11, A4, orientación y escala 1:500–1:12.000.000.
+7. ~~Leyenda de impresión con elementos del usuario.~~ Corregido: leyenda React con mediciones,
+   dibujos y coordenadas; pendiente título editable (opcional).
+8. Corregir colisión de IDs en `anm_records` (servicios que comparten `layerId`) y añadir
+   `nombre`, bbox y R-Tree propio antes de ingerir las 6 capas núcleo restantes.
 
 ## Comandos
 
 ```powershell
-cargo test --workspace --locked
-cargo run -p sigm-app
-cargo build --release --workspace --locked
+npm run dev          # desarrollo
+npm run build        # typecheck + build
+npm run dist         # instalador NSIS
+npm run dist:portable
 ```
 
-Los datos locales se guardan en el directorio de datos del usuario (`co.sigm.desktop/v0.5`) salvo que se defina `SIGM_DATA_DIR`.
+Smoke test:
+
+```powershell
+$env:SIGM_SMOKE='1'; npx electron out/main/index.js
+```
+
+Smoke con capturas de coordenadas, snap, diálogo de impresión y hoja de impresión:
+
+```powershell
+$env:SIGM_SMOKE='1'; $env:SIGM_SMOKE_UI='1'; npx electron out/main/index.js
+```
+
+Sincronización ANM completa (sin UI):
+
+```powershell
+$env:SIGM_SYNC_TEST='1'; npx electron out/main/index.js
+```
+
+

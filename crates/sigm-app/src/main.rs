@@ -9,6 +9,7 @@ mod export_footer;
 mod features;
 mod pdf;
 mod print;
+mod project_file;
 mod snap;
 #[cfg(test)]
 #[expect(dead_code, reason = "soporte de pruebas HTTP")]
@@ -304,7 +305,7 @@ impl SigmApp {
             None
         };
 
-        Self {
+        let mut app = Self {
             tiles: Box::new(HttpTiles::new(
                 basemaps::source(saved_basemap),
                 cc.egui_ctx.clone(),
@@ -397,7 +398,21 @@ impl SigmApp {
             print_orientation: Orientation::Landscape,
             print_scale: None,
             print_legend: LegendOptions::default(),
+        };
+        if let Some(path) = std::env::var_os("SIGM_OPEN_PROJECT") {
+            match std::fs::read_to_string(&path)
+                .map_err(|error| format!("No se pudo leer el proyecto: {error}"))
+                .and_then(|raw| project_file::parse_project_file(&raw))
+            {
+                Ok(project) => {
+                    app.apply_scene(&project.scene, &cc.egui_ctx);
+                    app.project_name = project.name;
+                    app.status = format!("Proyecto abierto: {}", app.project_name);
+                }
+                Err(error) => app.toast(error, ToastTone::Error),
+            }
         }
+        app
     }
 
     fn coords_format_slug(format: CoordsFormat) -> &'static str {
@@ -1225,12 +1240,19 @@ impl SigmApp {
         let mut load_id = None;
         let mut delete_id = None;
         let mut save = false;
+        let mut import_path: Option<PathBuf> = None;
         egui::Window::new("Proyectos y escenas")
             .open(&mut open)
             .resizable(true)
             .default_width(400.0)
             .show(ctx, |ui| {
                 ui.weak("Guarda la vista actual, mapa base, capas visibles y estilos.");
+                ui.add_space(4.0);
+                if ui.button("Importar proyecto (.json)").clicked() {
+                    import_path = rfd::FileDialog::new()
+                        .add_filter("Proyecto JSON", &["json"])
+                        .pick_file();
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 80.0).max(160.0);
@@ -1274,6 +1296,39 @@ impl SigmApp {
             });
         self.projects_open = open;
 
+        if let Some(path) = import_path {
+            match std::fs::read_to_string(&path)
+                .map_err(|error| format!("No se pudo leer el archivo: {error}"))
+                .and_then(|raw| project_file::parse_project_file(&raw))
+            {
+                Ok(project) => {
+                    self.apply_scene(&project.scene, ctx);
+                    let millis = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let id = format!("proj-{millis}-{}", self.project_seq);
+                    self.project_seq += 1;
+                    let scene = self.scene().to_string();
+                    match self.db.save_project(
+                        &id,
+                        &project.name,
+                        &scene,
+                        &sigm_core::time::now_iso(),
+                    ) {
+                        Ok(()) => {
+                            self.projects = self.db.list_projects().unwrap_or_default();
+                            self.project_name.clear();
+                            self.toast("Proyecto importado", ToastTone::Success);
+                        }
+                        Err(error) => {
+                            self.toast(format!("No se pudo guardar: {error}"), ToastTone::Error)
+                        }
+                    }
+                }
+                Err(error) => self.toast(error, ToastTone::Error),
+            }
+        }
         if save {
             let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
