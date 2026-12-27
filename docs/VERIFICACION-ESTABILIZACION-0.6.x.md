@@ -58,3 +58,24 @@ Comparativa con la línea base 0.6.0 (commit `8e0eef9`): 111 passed, 0 failed, 5
 - **`main.rs`:** único ajuste funcional/visual en «Mis datos»: color de advertencia para métricas de área fuera de dominio o inválidas. Sin refactor masivo; decisión de organización documentada en `docs/NOTAS-ESTABILIZACION-0.6.x.md`.
 - **Documentación:** `docs/NOTAS-ESTABILIZACION-0.6.x.md`, este archivo, `README.md`, `STATUS.md` y `docs/GUIA-DE-USO.md` actualizados; aviso legal de `README.md` y `docs/GUIA-DE-USO.md` conservado literal (verificado contra `sigm_core::legal::LEGAL_NOTICE`).
 - **Fuera de alcance en fase 7:** no se reconstruyó el instalador, no se ejecutó el job CI `msrv` con Rust 1.95 localmente (toolchain local 1.99.1), no se ejecutaron pruebas live y no se hizo push.
+
+## Correcciones posteriores verificadas (2026-12-27)
+
+Tras la estabilización inicial se aplicaron cuatro correcciones sobre `main`:
+
+| Commit | Área | Cambio verificado |
+|---|---|---|
+| `713666b` | Caché ArcGIS | `saved_at` es la fecha real del catálogo guardado; una consulta parcial no reemplaza la fecha de la caché completa y la caché en memoria (TTL) conserva `saved_at`, `last_complete_at` y fechas por servicio iguales a disco. Pruebas nuevas en `http_integration.rs` (18 pruebas). |
+| `1c5a314` | Parser geometrías | `features::parse` rechaza anillos malformados (sin cierre, <4 posiciones, posiciones inválidas/repetidas, <3 vértices distintos) y rechaza el Polygon/MultiPolygon completo si cualquier anillo/componente es inválido; sin deduplicación, auto-cierre ni omisión silenciosa. |
+| `a52c2b0` | Exportación | Si el aviso legal no cabe en la imagen, `draw_footer` amplía el lienzo (alto y ancho mínimo) conservando la imagen original y dibuja el aviso legal completo; nunca trunca líneas. Pruebas con 1x1, 7x10, 30x20, 60x40, 120x50, 300x60, 320x40 (12 pruebas de footer). |
+| `3f50d83` | Mapas base | 11 mapas públicos sin API key (Esri Imagery/Hybrid/Street/Topo/Terrain/NatGeo, OSM, CARTO Light/Voyager/Dark, OpenTopoMap); Google retirado con alias legacy `google-satellite`→EsriImagery, `google-hybrid`→EsriHybrid, `google-streets`→EsriStreet; mapa por defecto `EsriHybrid`; URLs nuevas verificadas con HTTP 200. |
+
+Verificación local en `main` tras integrar (2026-12-27):
+
+| Comando | Resultado |
+|---|---|
+| `cargo fmt --all -- --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | exit 0, sin warnings |
+| `cargo test --workspace --locked` | exit 0; **193 passed, 0 failed, 5 ignored** (app 110+3 ign, self_check 1, core 29, data 16, map 2, sources 17+2 ign, http_integration 18) |
+
+El workflow `CI` completo (Test, MSRV 1.95 e Instalador Windows x64 con GUI y fallo simulado) se ejecutó en GitHub Actions tras el push; resultado en la sección de CI del run correspondiente.

@@ -96,3 +96,10 @@ Archivos: `.github/workflows/ci.yml`, `scripts/test_installer.ps1`, `crates/sigm
 - El job `msrv` (Rust 1.95) no se ejecutó localmente (toolchain local 1.99.1); queda a cargo de CI.
 - No se regeneró el instalador ni se publicó release en la fase 7; la versión del workspace y `Cargo.lock` no cambiaron.
 - `main.rs` no se refactorizó; la UI fue validada por compilación, clippy y pruebas, sin smoke visual manual en esta fase.
+
+## Correcciones posteriores (2026-12-27)
+
+- Caché ArcGIS en memoria: fechas reales de catálogo/caché preservadas (sin usar la hora de una consulta parcial como fecha de caché).
+- Parser de geometrías: rechazo estricto de anillos malformados sin reconstrucción silenciosa; un anillo/componente inválido invalida el Polygon/MultiPolygon.
+- Exportación PNG/JPEG: si el aviso legal no cabe, se amplía el lienzo para conservar el texto legal completo.
+- Mapas base: 11 mapas públicos variados sin API key; retirados los mapas Google duplicados con alias legacy; por defecto Esri Hybrid.
