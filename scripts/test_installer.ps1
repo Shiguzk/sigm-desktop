@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Installer = 'dist\SIGM-Desktop-0.6.0-setup-x64.exe',
-    [string]$CleanRoot = 'E:\Temp\opencode\sigm-installer-test'
+    [string]$CleanRoot = 'E:\Temp\opencode\sigm-installer-test',
+    [switch]$SkipGui
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,7 +84,8 @@ function Write-Resultado {
     $lines.Add("fecha=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'))
     $lines.Add("equipo=$env:COMPUTERNAME")
     $lines.Add("resultado=$Status")
-    $lines.Add("entorno=perfil limpio local (no VM / no Windows Sandbox)")
+    $entorno = if ($env:GITHUB_ACTIONS -eq 'true') { "GitHub Actions windows-latest (VM Windows x64 limpia)" } elseif ($SkipGui) { "perfil limpio local (sin GUI)" } else { "perfil limpio local (no VM / no Windows Sandbox)" }
+    $lines.Add("entorno=$entorno")
     $lines.Add("installer=$Installer")
     $lines.Add("clean_root=$CleanRoot")
     $lines.Add("install_dir=$installDir")
@@ -141,6 +143,8 @@ try {
     $script:summaryLines.Add("self_check=$($report.Trim() -replace '`r?`n', ' | ')")
 
     # 6. Smoke GUI
+    $smokePath = ''; $smokeSize = 0
+    if (-not $SkipGui) {
     $env:SIGM_DATA_DIR = $dataDir
     $script:guiProc = Start-Process -FilePath $installedExe -PassThru
     $deadline = (Get-Date).AddSeconds(15)
@@ -195,6 +199,9 @@ try {
         }
     }
     $script:guiProc = $null
+    } else {
+        $script:summaryLines.Add("gui_smoke=omitido (-SkipGui)")
+    }
 
     # 7. Desinstalacion silenciosa
     $unins = Join-Path $installDir 'unins000.exe'
@@ -217,7 +224,7 @@ try {
     Write-Host ("Instalador: {0}" -f $Installer)
     Write-Host ("SHA-256 instalador: {0}" -f $installerHash)
     Write-Host ("SHA-256 exe instalado: {0}" -f $installedHash)
-    Write-Host ("Smoke PNG: {0} ({1} bytes)" -f $smokePath, $smokeSize)
+    if (-not $SkipGui) { Write-Host ("Smoke PNG: {0} ({1} bytes)" -f $smokePath, $smokeSize) }
     Write-Host ("Resultado: {0}" -f $resultPath)
     Write-Host 'PASS'
 } catch {

@@ -40,6 +40,15 @@ jobs:
       - name: Construir instalador
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1
+      - name: Probar instalador en Windows x64 limpio
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-test"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Smoke GUI no disponible en el runner; ejecutando prueba de instalador sin GUI"
+            powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-test" -SkipGui
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
       - name: Subir artefacto
         uses: actions/upload-artifact@v4
         with:

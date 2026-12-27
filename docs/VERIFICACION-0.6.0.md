@@ -85,7 +85,7 @@ arcgis_client=ok
 ## Pendientes que impiden declarar G6 cumplido
 
 1. **Prueba en Windows x64 limpio (VM/Windows Sandbox)**: no ejecutada. En este equipo `C:\Windows\System32\WindowsSandbox.exe` no existe. La prueba local de `scripts\test_installer.ps1` es un perfil limpio local, no una máquina limpia.
-2. **CI remoto**: `.github/workflows/ci.yml` no se ha ejecutado en GitHub Actions; falta copiar los cambios y hacer commit/push en el repo de staging (fuera del alcance de este subagente).
+2. **CI remoto**: workflow `CI` en verde en `main` para el commit `95a3f5a` (run `52056997198`, job Test Windows x64: formato, clippy y 111 pruebas OK). El job `package` con prueba de instalador en runner limpio se ejecuta vía `workflow_dispatch`; su resultado se registra al cierre.
 4. **Pruebas live**: las 5 pruebas marcadas `#[ignore]` siguen sin ejecutarse.
 
 El tag/release 0.6.0 queda bloqueado hasta recibir la evidencia de la VM/Windows Sandbox limpia y el CI en verde.
