@@ -2,7 +2,10 @@
 
 mod anm_sync;
 mod arcgis_layers;
+mod area_check;
 mod basemaps;
+mod bitmap_font;
+mod export_footer;
 mod features;
 mod pdf;
 mod print;
@@ -19,7 +22,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use sigm_core::{
     APP_NAME,
-    geodesy::{Bbox, format_ctm12, format_dms, from_ctm12, resolution_at_zoom},
+    geodesy::{
+        Bbox, GeodesyError, format_ctm12, format_dms, parse_coord_input, resolution_at_zoom,
+    },
+    legal::LEGAL_NOTICE,
     types::{ActiveTool, CoordsFormat, LayerStyle, ToastMessage, ToastTone},
 };
 use sigm_data::{Db, DbInfo, FeatureRecord};
@@ -436,7 +442,11 @@ impl SigmApp {
         match self.coords_format {
             CoordsFormat::LatLngDec => format!("{lat:.6}, {lng:.6}"),
             CoordsFormat::LatLngDms => {
-                format!("{} {}", format_dms(lat, "N", "S"), format_dms(lng, "E", "W"))
+                format!(
+                    "{} {}",
+                    format_dms(lat, "N", "S"),
+                    format_dms(lng, "E", "W")
+                )
             }
             CoordsFormat::Ctm12 => format_ctm12(lat, lng),
         }
@@ -566,7 +576,9 @@ impl SigmApp {
         }
         // Esperar a que termine la ráfaga de rueda/paneo antes de consultar SQLite
         // para mantener el zoom fluido.
-        if !self.reload_requested && self.last_motion.elapsed() < Duration::from_millis(RELOAD_DEBOUNCE_MS) {
+        if !self.reload_requested
+            && self.last_motion.elapsed() < Duration::from_millis(RELOAD_DEBOUNCE_MS)
+        {
             ctx.request_repaint_after(Duration::from_millis(RELOAD_DEBOUNCE_MS));
             return;
         }
@@ -623,21 +635,9 @@ impl SigmApp {
         self.load_ms = started.elapsed().as_secs_f32() * 1000.0;
     }
 
-    fn parse_goto(&self) -> Option<(f64, f64, f64)> {
-        let raw = self.goto_input.trim().replace(' ', "");
-        let (first, second) = raw.split_once(',')?;
-        let a: f64 = first.parse().ok()?;
-        let b: f64 = second.parse().ok()?;
-        if a.abs() <= 90.0 && b.abs() <= 180.0 {
-            Some((b, a, 14.0))
-        } else {
-            let point = from_ctm12(a, b);
-            if point.lat.is_finite() && point.lng.is_finite() {
-                Some((point.lng, point.lat, 14.0))
-            } else {
-                None
-            }
-        }
+    fn parse_goto(&self) -> Result<(f64, f64, f64), GeodesyError> {
+        let point = parse_coord_input(&self.goto_input)?;
+        Ok((point.lng, point.lat, 14.0))
     }
 
     fn syncing(&self) -> bool {
@@ -719,19 +719,20 @@ impl SigmApp {
             let (w, h) = (img.width() * scale, img.height() * scale);
             img = image::imageops::resize(&img, w, h, image::imageops::FilterType::CatmullRom);
         }
-        if self.export_footer {
-            let footer_h = (36 * scale).min(img.height() / 3).max(24);
-            let bar = image::Rgba([15, 20, 28, 240]);
-            let accent = image::Rgba([245, 158, 11, 255]);
-            for x in 0..img.width() {
-                for y in (img.height() - footer_h)..img.height() {
-                    img.put_pixel(x, y, bar);
-                }
-                if img.height() > footer_h {
-                    img.put_pixel(x, img.height() - footer_h, accent);
-                }
-            }
-        }
+        let title = if self.export_title.trim().is_empty() {
+            "Mapa minero"
+        } else {
+            self.export_title.trim()
+        };
+        let attribution = self.attribution_text();
+        let generated_at = sigm_core::time::now_iso();
+        export_footer::draw_footer(
+            &mut img,
+            title,
+            &attribution,
+            &generated_at,
+            self.export_footer,
+        );
         let (name, filter, ext) = match self.export_format {
             ExportFormat::Png => ("sigm-mapa.png", "PNG", "png"),
             ExportFormat::Jpeg => ("sigm-mapa.jpg", "JPEG", "jpg"),
@@ -831,7 +832,9 @@ impl SigmApp {
                     ToastTone::Success,
                 );
                 self.status = "Hoja de impresión generada".to_string();
-                let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn();
             }
             Err(error) => self.toast(format!("No se pudo guardar: {error}"), ToastTone::Error),
         }
@@ -874,7 +877,8 @@ impl SigmApp {
             self.reload_requested = true;
         }
         if let Some(styles) = scene.get("styles") {
-            if let Ok(parsed) = serde_json::from_value::<HashMap<String, LayerStyle>>(styles.clone())
+            if let Ok(parsed) =
+                serde_json::from_value::<HashMap<String, LayerStyle>>(styles.clone())
             {
                 self.styles = parsed;
                 self.styles_dirty = true;
@@ -1113,10 +1117,8 @@ impl SigmApp {
                                     }
                                 });
                                 for meta in remote_active {
-                                    let key = snap::service_snap_key(
-                                        &meta.service_id,
-                                        meta.layer_id,
-                                    );
+                                    let key =
+                                        snap::service_snap_key(&meta.service_id, meta.layer_id);
                                     let mut on = self.snap_config.layers.contains(&key);
                                     let label = format!("{} ({})", meta.name, meta.group_label);
                                     if ui.checkbox(&mut on, label).changed() {
@@ -1136,7 +1138,9 @@ impl SigmApp {
                         ui.weak("Cargando geometrías de contexto para ajuste…");
                     });
                 } else if self.viewport.zoom < 10.0 && !self.arcgis.visible.is_empty() {
-                    ui.weak("Acerca a zoom ≥ 10 para ajustar sobre Cuadrícula, Celda y capas en línea.");
+                    ui.weak(
+                        "Acerca a zoom ≥ 10 para ajustar sobre Cuadrícula, Celda y capas en línea.",
+                    );
                 }
             });
         self.snap_open = open;
@@ -1168,7 +1172,11 @@ impl SigmApp {
                 ui.label(egui::RichText::new("Unidades de medición").strong());
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tools.unit, tools::Unit::Auto, "Auto (m/km)");
-                    ui.selectable_value(&mut self.tools.unit, tools::Unit::Kilometers, "Siempre km");
+                    ui.selectable_value(
+                        &mut self.tools.unit,
+                        tools::Unit::Kilometers,
+                        "Siempre km",
+                    );
                 });
                 ui.add_space(6.0);
                 ui.separator();
@@ -1185,7 +1193,10 @@ impl SigmApp {
                 }
                 ui.add_space(6.0);
                 ui.collapsing("Diagnóstico avanzado", |ui| {
-                    ui.checkbox(&mut self.show_spike, "Prueba de carga (Spike 20k polígonos)");
+                    ui.checkbox(
+                        &mut self.show_spike,
+                        "Prueba de carga (Spike 20k polígonos)",
+                    );
                     ui.weak(format!(
                         "Frame: {:.1} ms · FPS: {:.0} · Spike visibles: {}",
                         self.frame_ms,
@@ -1224,8 +1235,7 @@ impl SigmApp {
                             .hint_text("Nombre del proyecto")
                             .desired_width(w),
                     );
-                    let enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let clicked = ui
                         .add_enabled(
                             !self.project_name.trim().is_empty(),
@@ -1343,7 +1353,10 @@ impl SigmApp {
                         .hint_text("Mapa minero")
                         .desired_width(width),
                 );
-                ui.checkbox(&mut self.export_footer, "Añadir banda de pie inferior");
+                ui.checkbox(
+                    &mut self.export_footer,
+                    "Añadir título, fuente y fecha en la banda de pie (el aviso legal siempre se incluye)",
+                );
                 let out_w = self.map_rect.width() * self.map_ppp * self.export_scale as f32;
                 let out_h = self.map_rect.height() * self.map_ppp * self.export_scale as f32;
                 ui.weak(format!("Salida estimada: {out_w:.0} × {out_h:.0} px"));
@@ -1487,13 +1500,25 @@ impl SigmApp {
             ("Acercar mapa", PaletteAction::ZoomIn),
             ("Alejar mapa", PaletteAction::ZoomOut),
             ("Herramienta: Mover", PaletteAction::Tool(ActiveTool::Pan)),
-            ("Medir distancia", PaletteAction::Tool(ActiveTool::MeasureDistance)),
+            (
+                "Medir distancia",
+                PaletteAction::Tool(ActiveTool::MeasureDistance),
+            ),
             ("Medir área", PaletteAction::Tool(ActiveTool::MeasureArea)),
             ("Dibujar punto", PaletteAction::Tool(ActiveTool::DrawPoint)),
             ("Dibujar línea", PaletteAction::Tool(ActiveTool::DrawLine)),
-            ("Dibujar polígono", PaletteAction::Tool(ActiveTool::DrawPolygon)),
-            ("Añadir nota de texto", PaletteAction::Tool(ActiveTool::DrawText)),
-            ("Capturar coordenadas", PaletteAction::Tool(ActiveTool::CaptureCoords)),
+            (
+                "Dibujar polígono",
+                PaletteAction::Tool(ActiveTool::DrawPolygon),
+            ),
+            (
+                "Añadir nota de texto",
+                PaletteAction::Tool(ActiveTool::DrawText),
+            ),
+            (
+                "Capturar coordenadas",
+                PaletteAction::Tool(ActiveTool::CaptureCoords),
+            ),
             ("Sincronizar todas las capas ANM", PaletteAction::SyncAll),
             ("Exportar imagen…", PaletteAction::Export),
             ("Imprimir hoja PDF…", PaletteAction::Print),
@@ -1685,7 +1710,10 @@ impl SigmApp {
             self.refresh_search();
             if disconnected && !finished {
                 self.status = "Sincronización interrumpida".to_string();
-                self.toast("El hilo de sincronización finalizó inesperadamente", ToastTone::Error);
+                self.toast(
+                    "El hilo de sincronización finalizó inesperadamente",
+                    ToastTone::Error,
+                );
             }
         } else {
             self.sync_rx = Some(rx);
@@ -1698,7 +1726,8 @@ impl SigmApp {
             self.hits.clear();
             return;
         }
-        let filter = (!self.search_layer_filter.is_empty()).then_some(self.search_layer_filter.as_str());
+        let filter =
+            (!self.search_layer_filter.is_empty()).then_some(self.search_layer_filter.as_str());
         match self.db.search_filtered(&query, filter, SEARCH_LIMIT) {
             Ok(hits) => self.hits = hits,
             Err(error) => self.status = format!("Búsqueda: {error}"),
@@ -1745,7 +1774,11 @@ impl SigmApp {
                     let current = self.tools.active;
                     for (tool, label, tip) in [
                         (ActiveTool::Pan, "Mover", "Desplazar mapa y consultar"),
-                        (ActiveTool::MeasureDistance, "Distancia", "Medir distancia geodésica"),
+                        (
+                            ActiveTool::MeasureDistance,
+                            "Distancia",
+                            "Medir distancia geodésica",
+                        ),
                         (ActiveTool::MeasureArea, "Área", "Medir área y perímetro"),
                         (ActiveTool::DrawPoint, "Punto", "Marcar punto"),
                         (ActiveTool::DrawLine, "Línea", "Dibujar polilínea"),
@@ -1754,9 +1787,7 @@ impl SigmApp {
                         (ActiveTool::CaptureCoords, "Coords", "Capturar coordenadas"),
                     ] {
                         let active = current == tool;
-                        let resp = ui
-                            .selectable_label(active, label)
-                            .on_hover_text(tip);
+                        let resp = ui.selectable_label(active, label).on_hover_text(tip);
                         if resp.clicked() {
                             self.tools.set_active(tool);
                             self.status = format!("Herramienta: {}", tool_label(tool));
@@ -1802,7 +1833,11 @@ impl SigmApp {
                             self.projects = self.db.list_projects().unwrap_or_default();
                             self.projects_open = true;
                         }
-                        if ui.button("Imprimir").on_hover_text("Generar hoja PDF").clicked() {
+                        if ui
+                            .button("Imprimir")
+                            .on_hover_text("Generar hoja PDF")
+                            .clicked()
+                        {
                             self.print_open = true;
                         }
                         if ui
@@ -2056,12 +2091,8 @@ impl SigmApp {
                     let mut changed = false;
                     ui.horizontal(|ui| {
                         if ui.color_edit_button_srgba(&mut color).changed() {
-                            style.color = format!(
-                                "#{:02x}{:02x}{:02x}",
-                                color.r(),
-                                color.g(),
-                                color.b()
-                            );
+                            style.color =
+                                format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b());
                             changed = true;
                         }
                         ui.label(name);
@@ -2108,7 +2139,10 @@ impl SigmApp {
                         ui.label(layer_name(id));
                         with_layout_right(ui, |ui| {
                             if ui
-                                .add_enabled(index + 1 < visible.len(), egui::Button::new("↓").small())
+                                .add_enabled(
+                                    index + 1 < visible.len(),
+                                    egui::Button::new("↓").small(),
+                                )
                                 .clicked()
                             {
                                 move_down = Some(index);
@@ -2334,8 +2368,14 @@ impl SigmApp {
                     .map(|d| hex_color(d.color))
                     .unwrap_or(theme::TEXT_MUTED);
                 let sigm = &hit.props["_sigm"];
-                let exp = sigm.get("expediente").and_then(|v| v.as_str()).unwrap_or("");
-                let mpio = sigm.get("municipios").and_then(|v| v.as_str()).unwrap_or("");
+                let exp = sigm
+                    .get("expediente")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let mpio = sigm
+                    .get("municipios")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let subtitle = match (exp.is_empty(), mpio.is_empty()) {
                     (false, false) => format!("{exp} · {mpio}"),
                     (false, true) => exp.to_string(),
@@ -2358,10 +2398,8 @@ impl SigmApp {
                 let resp = frame
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let (dot, _) = ui.allocate_exact_size(
-                                egui::vec2(7.0, 7.0),
-                                egui::Sense::hover(),
-                            );
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot.center(), 3.5, color);
                             ui.label(egui::RichText::new(feature_name(hit)).strong());
                         });
@@ -2395,11 +2433,11 @@ impl SigmApp {
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Ir").clicked() || enter {
                 match self.parse_goto() {
-                    Some((lng, lat, zoom)) => {
+                    Ok((lng, lat, zoom)) => {
                         self.jump = Some((lng, lat, zoom));
                         self.status = format!("Centrado en {lat:.4}, {lng:.4}");
                     }
-                    None => self.toast("Coordenada inválida", ToastTone::Error),
+                    Err(error) => self.toast(error.to_string(), ToastTone::Error),
                 }
             }
         });
@@ -2457,27 +2495,17 @@ impl SigmApp {
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Añadir").clicked() || enter {
-                    let raw = self.manual_coord_input.trim().replace(' ', "");
-                    let parsed = raw.split_once(',').and_then(|(a, b)| {
-                        let x: f64 = a.parse().ok()?;
-                        let y: f64 = b.parse().ok()?;
-                        if x.abs() <= 90.0 && y.abs() <= 180.0 {
-                            Some((x, y))
-                        } else {
-                            let pt = from_ctm12(x, y);
-                            (pt.lat.is_finite() && pt.lng.is_finite()).then_some((pt.lat, pt.lng))
+                    match parse_coord_input(&self.manual_coord_input) {
+                        Ok(point) => {
+                            let prev = self.tools.active;
+                            self.tools.set_active(ActiveTool::CaptureCoords);
+                            self.tools.click(point);
+                            self.tools.set_active(prev);
+                            self.jump = Some((point.lng, point.lat, self.viewport.zoom.max(13.0)));
+                            self.manual_coord_input.clear();
+                            self.toast("Coordenada añadida", ToastTone::Success);
                         }
-                    });
-                    if let Some((lat, lng)) = parsed {
-                        let prev = self.tools.active;
-                        self.tools.set_active(ActiveTool::CaptureCoords);
-                        self.tools.click(sigm_core::geodesy::LatLng::new(lat, lng));
-                        self.tools.set_active(prev);
-                        self.jump = Some((lng, lat, self.viewport.zoom.max(13.0)));
-                        self.manual_coord_input.clear();
-                        self.toast("Coordenada añadida", ToastTone::Success);
-                    } else {
-                        self.toast("Formato inválido (usa lat, lng o E, N)", ToastTone::Error);
+                        Err(error) => self.toast(error.to_string(), ToastTone::Error),
                     }
                 }
             });
@@ -2500,6 +2528,7 @@ impl SigmApp {
                 }
             });
         });
+        ui.weak(tools::MEASUREMENT_NOTE);
         ui.add_space(4.0);
 
         let mut toggle_shape = None;
@@ -2524,7 +2553,11 @@ impl SigmApp {
                             remove_shape = Some(shape.id);
                         }
                         if let Some(bbox) = shape.bbox() {
-                            if ui.small_button("Ir").on_hover_text("Centrar en mapa").clicked() {
+                            if ui
+                                .small_button("Ir")
+                                .on_hover_text("Centrar en mapa")
+                                .clicked()
+                            {
                                 zoom_bbox = Some(bbox);
                             }
                         }
@@ -2633,9 +2666,44 @@ impl SigmApp {
                         .strong()
                         .size(16.0),
                 );
-                if let Some(area) = sigm.get("area_ha").and_then(|v| v.as_f64()) {
-                    ui.weak(format!("Área: {area:.2} ha"));
+                let declared = sigm.get("area_ha").and_then(|v| v.as_f64());
+                match area_check::compare_area(declared, &feature.geom) {
+                    Some(cmp) => {
+                        ui.weak(format!("Área reportada por ANM: {:.2} ha", cmp.declared_ha))
+                            .on_hover_text("Valor declarado por la ANM; no se sobrescribe.");
+                        ui.weak(format!(
+                            "Área de geometría descargada (calculada localmente): {:.2} ha",
+                            cmp.computed_ha
+                        ))
+                        .on_hover_text(
+                            "Área calculada sobre la geometría descargada, que puede venir simplificada por el servicio (maxAllowableOffset).",
+                        );
+                        match cmp.verdict {
+                            area_check::AreaVerdict::Match => {
+                                ui.weak("Coincide dentro de la tolerancia (1 % o 1 ha).");
+                            }
+                            area_check::AreaVerdict::Discrepancy => {
+                                ui.colored_label(
+                                    theme::ACCENT,
+                                    format!(
+                                        "Discrepancia: {:+.2} ha ({:+.2} %). La geometría simplificada no conserva necesariamente el área original; se conserva el valor ANM sin reemplazarlo.",
+                                        cmp.diff_ha, cmp.diff_percent
+                                    ),
+                                )
+                                .on_hover_text(
+                                    "Área calculada sobre la geometría descargada, que puede venir simplificada por el servicio (maxAllowableOffset).",
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(area) = declared.filter(|value| value.is_finite()) {
+                            ui.weak(format!("Área reportada por ANM: {area:.2} ha"));
+                            ui.weak("No se pudo calcular el área de la geometría descargada.");
+                        }
+                    }
                 }
+                ui.weak("El área ANM es un atributo de la fuente y no se sobrescribe.");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button("Centrar en mapa").clicked() {
@@ -2750,13 +2818,20 @@ impl SigmApp {
                                 CoordsFormat::Ctm12 => "CTM12",
                             })
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut next_fmt, CoordsFormat::LatLngDec, "Decimal");
+                                ui.selectable_value(
+                                    &mut next_fmt,
+                                    CoordsFormat::LatLngDec,
+                                    "Decimal",
+                                );
                                 ui.selectable_value(&mut next_fmt, CoordsFormat::LatLngDms, "DMS");
                                 ui.selectable_value(&mut next_fmt, CoordsFormat::Ctm12, "CTM12");
                             });
                         let coords = self.coords_label();
                         if ui
-                            .add(egui::Button::new(egui::RichText::new(&coords).monospace()).frame(false))
+                            .add(
+                                egui::Button::new(egui::RichText::new(&coords).monospace())
+                                    .frame(false),
+                            )
                             .on_hover_text("Clic para copiar coordenada")
                             .clicked()
                             && coords != "—"
@@ -2773,6 +2848,26 @@ impl SigmApp {
             ui.ctx().copy_text(text);
             self.toast("Coordenada copiada", ToastTone::Success);
         }
+    }
+
+    fn draw_legal_notice(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("legal_notice_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(12, 3)),
+            )
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(LEGAL_NOTICE)
+                            .size(9.5)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            });
     }
 
     fn draw_map_overlays(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
@@ -2839,8 +2934,20 @@ impl SigmApp {
         let mpp = resolution_at_zoom(self.viewport.zoom, self.viewport.center.lat);
         if mpp.is_finite() && mpp > 0.0 {
             let targets = [
-                50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0,
-                50_000.0, 100_000.0, 200_000.0, 500_000.0, 1_000_000.0,
+                50.0,
+                100.0,
+                200.0,
+                500.0,
+                1_000.0,
+                2_000.0,
+                5_000.0,
+                10_000.0,
+                20_000.0,
+                50_000.0,
+                100_000.0,
+                200_000.0,
+                500_000.0,
+                1_000_000.0,
             ];
             let chosen = targets
                 .iter()
@@ -2860,10 +2967,8 @@ impl SigmApp {
                 .show(ui.ctx(), |ui| {
                     theme::overlay_frame().show(ui, |ui| {
                         ui.label(egui::RichText::new(label).small().strong());
-                        let (bar_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(width_px, 4.0),
-                            egui::Sense::hover(),
-                        );
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(width_px, 4.0), egui::Sense::hover());
                         ui.painter().rect_filled(bar_rect, 1.0, theme::TEXT_PRIMARY);
                         let half = egui::Rect::from_min_size(
                             bar_rect.min,
@@ -2922,6 +3027,7 @@ impl eframe::App for SigmApp {
         self.draw_sidebar(ui);
         self.draw_inspector(ui);
         self.draw_status_bar(ui);
+        self.draw_legal_notice(ui);
 
         let mut map_area = egui::Rect::NOTHING;
         egui::CentralPanel::default()

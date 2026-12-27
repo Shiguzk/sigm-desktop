@@ -97,6 +97,10 @@ Ninguna variable es obligatoria. Ver [`.env.example`](.env.example):
 - La licencia MIT de este repositorio cubre únicamente el código fuente aquí publicado. No otorga derechos sobre datos, teselas, imágenes ni servicios de terceros.
 - El uso que hagas de los servicios de terceros consultados por la aplicación es tu responsabilidad.
 
+## Aviso legal
+
+SIGM Desktop presenta información geográfica y minera obtenida de fuentes públicas y servicios externos. La información puede contener errores, diferencias de actualización o simplificaciones geométricas. Su visualización no constituye certificación de títulos, derechos mineros, linderos, áreas ni situación jurídica de los predios o concesiones. Para efectos oficiales, consulte las fuentes y autoridades competentes.
+
 ## Licencia
 
 Código bajo licencia [MIT](LICENSE). Copyright © 2026 Shiguzk.

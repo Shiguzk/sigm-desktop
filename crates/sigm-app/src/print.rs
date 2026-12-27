@@ -1,6 +1,29 @@
 //! Hoja de impresión: diseños de página, escalas gráficas y composición del PDF.
 
 use crate::pdf::{Color, PdfPage};
+use sigm_core::legal::LEGAL_NOTICE;
+
+/// Ajusta texto a líneas usando ancho aproximado de Helvetica (0.5 * tamaño por carácter).
+pub fn wrap_text(text: &str, size: f64, max_width: f64) -> Vec<String> {
+    let max_chars = ((max_width / (size * 0.5)).floor() as usize).max(20);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let extra = if current.is_empty() { 0 } else { 1 };
+        if !current.is_empty() && current.chars().count() + extra + word.chars().count() > max_chars
+        {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PrintLayout {
@@ -117,18 +140,25 @@ pub struct SheetData<'a> {
     pub generated_at: &'a str,
 }
 
-pub fn build_sheet(
-    layout: PrintLayout,
-    orientation: Orientation,
-    data: &SheetData<'_>,
-) -> Vec<u8> {
+pub fn build_sheet(layout: PrintLayout, orientation: Orientation, data: &SheetData<'_>) -> Vec<u8> {
     let (page_w, page_h) = page_size_in(layout, orientation);
     let mut page = PdfPage::new(page_w, page_h);
     let w_pt = page_w * 72.0;
     let h_pt = page_h * 72.0;
-    let margin = 30.0;
+    let mut margin = 30.0;
 
     page.rect(0.0, 0.0, w_pt, h_pt, Color::WHITE);
+
+    // Aviso legal en la parte inferior, envuelto en varias líneas.
+    let notice_size = 7.0;
+    let notice_line_h = 8.6;
+    let footer_block_h = |margin: f64| {
+        let lines = wrap_text(LEGAL_NOTICE, notice_size, w_pt - margin * 2.0).len() as f64;
+        margin + lines * notice_line_h + 22.0
+    };
+    if h_pt - margin - 6.0 - 26.0 - footer_block_h(margin) < 72.0 {
+        margin = 26.0;
+    }
 
     // Encabezado
     let title_y = h_pt - margin - 6.0;
@@ -141,9 +171,21 @@ pub fn build_sheet(
     );
     page.text(margin, title_y - 15.0, 9.0, &subtitle, false, Color::GRAY);
 
-    // Pie
-    let footer_y = margin;
-    let footer_line2 = footer_y + 12.0;
+    // Aviso legal en la parte inferior, envuelto en varias líneas.
+    let notice_lines = wrap_text(LEGAL_NOTICE, notice_size, w_pt - margin * 2.0);
+    let mut notice_y = margin;
+    for line in &notice_lines {
+        page.text(margin, notice_y, notice_size, line, false, Color::GRAY);
+        notice_y += notice_line_h;
+    }
+
+    // Pie: coordenadas y generación encima del aviso legal.
+    let coords_footer = format!("Coordenadas: {}", data.coords_label);
+    let coords_w = (coords_footer.chars().count() as f64) * 4.4;
+    let coords_x = (w_pt - margin - coords_w).max(margin);
+    let coords_y = notice_y + 2.0;
+    page.text(coords_x, coords_y, 8.0, &coords_footer, false, Color::GRAY);
+    let footer_y = coords_y + 10.0;
     page.text(
         margin,
         footer_y,
@@ -155,14 +197,10 @@ pub fn build_sheet(
         false,
         Color::GRAY,
     );
-    let coords_footer = format!("Coordenadas: {}", data.coords_label);
-    let coords_w = (coords_footer.chars().count() as f64) * 4.4;
-    let coords_x = (w_pt - margin - coords_w).max(margin);
-    page.text(coords_x, footer_line2, 8.0, &coords_footer, false, Color::GRAY);
 
     // Área del mapa (conservando proporción para no distorsionar escala ni geometrías)
     let map_top = title_y - 26.0;
-    let map_bottom = footer_line2 + 8.0;
+    let map_bottom = footer_y + 10.0;
     let area_w = w_pt - margin * 2.0;
     let area_h = (map_top - map_bottom).max(72.0);
     let src_w = data.map_px.0.max(1) as f64;
@@ -173,7 +211,13 @@ pub fn build_sheet(
     let map_x = margin + (area_w - placed_w) / 2.0;
     let map_y = map_bottom + (area_h - placed_h) / 2.0;
 
-    page.rect(map_x - 1.0, map_y - 1.0, placed_w + 2.0, placed_h + 2.0, Color::GRAY);
+    page.rect(
+        map_x - 1.0,
+        map_y - 1.0,
+        placed_w + 2.0,
+        placed_h + 2.0,
+        Color::GRAY,
+    );
     page.image(
         data.map_jpeg.clone(),
         data.map_px.0,
@@ -185,10 +229,23 @@ pub fn build_sheet(
     );
 
     // Leyenda superpuesta (esquina inferior izquierda del mapa)
-    draw_legend(&mut page, data, map_x + 8.0, map_y + 8.0, placed_w, placed_h);
+    draw_legend(
+        &mut page,
+        data,
+        map_x + 8.0,
+        map_y + 8.0,
+        placed_w,
+        placed_h,
+    );
 
     // Barra de escala (esquina inferior derecha del mapa)
-    draw_scale_bar(&mut page, data, map_x + placed_w - 8.0, map_y + 10.0, placed_w);
+    draw_scale_bar(
+        &mut page,
+        data,
+        map_x + placed_w - 8.0,
+        map_y + 10.0,
+        placed_w,
+    );
 
     page.finish()
 }
@@ -201,10 +258,7 @@ fn draw_legend(page: &mut PdfPage, data: &SheetData<'_>, x: f64, y: f64, map_w: 
         }
     }
     if data.legend.measurements {
-        lines.push((
-            None,
-            format!("Mediciones: {}", data.measurements),
-        ));
+        lines.push((None, format!("Mediciones: {}", data.measurements)));
     }
     if data.legend.drawings {
         lines.push((None, format!("Dibujos: {}", data.drawings)));
@@ -233,7 +287,14 @@ fn draw_legend(page: &mut PdfPage, data: &SheetData<'_>, x: f64, y: f64, map_w: 
     }
 
     page.rect(box_x, box_y, box_w, box_h, Color::WHITE);
-    page.text(box_x + 6.0, box_y + box_h - 11.0, 8.5, "Leyenda", true, Color::BLACK);
+    page.text(
+        box_x + 6.0,
+        box_y + box_h - 11.0,
+        8.5,
+        "Leyenda",
+        true,
+        Color::BLACK,
+    );
 
     let mut row_y = box_y + box_h - 22.0;
     for (color, label) in &lines {
@@ -261,8 +322,20 @@ fn draw_scale_bar(
         return;
     }
     let targets = [
-        50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0, 50_000.0,
-        100_000.0, 200_000.0, 500_000.0, 1_000_000.0,
+        50.0,
+        100.0,
+        200.0,
+        500.0,
+        1_000.0,
+        2_000.0,
+        5_000.0,
+        10_000.0,
+        20_000.0,
+        50_000.0,
+        100_000.0,
+        200_000.0,
+        500_000.0,
+        1_000_000.0,
     ];
     let map_px = data.map_px.0.max(1) as f64;
     let pt_per_px = placed_map_w_pt / map_px;
@@ -372,5 +445,46 @@ mod tests {
         assert!(text.contains("Leyenda"));
         assert!(text.contains("Títulos vigentes"));
         assert!(text.contains("/Subtype /Image"));
+        assert!(text.contains("no constituye certificaci"));
+        assert!(text.contains("SIGM Desktop presenta informaci"));
+    }
+
+    #[test]
+    fn notice_wrap_preserves_all_words() {
+        let lines = wrap_text(LEGAL_NOTICE, 7.0, 500.0);
+        assert!(lines.len() >= 3);
+        assert_eq!(lines.join(" "), LEGAL_NOTICE);
+        assert!(lines.iter().all(|line| line.chars().count() <= 500));
+    }
+
+    #[test]
+    fn sheet_a4_portrait_includes_notice_and_map() {
+        let data = SheetData {
+            title: "Mapa minero",
+            map_jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            map_px: (800, 600),
+            center: (4.6097, -74.0817),
+            zoom: 8.0,
+            layers: vec![("Títulos vigentes", "#f59e0b")],
+            measurements: 1,
+            drawings: 0,
+            captures: 0,
+            coords_label: "4.6097, -74.0817",
+            attribution: "ANM / Esri",
+            legend: LegendOptions::default(),
+            scale_label: "1:25.000".to_string(),
+            generated_at: "2026-11-11",
+        };
+        let pdf = build_sheet(PrintLayout::A4, Orientation::Portrait, &data);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("/Subtype /Image"));
+        assert!(text.contains("no constituye certificaci"));
+        assert!(text.contains("SIGM Desktop presenta informaci"));
+        let notice_lines = wrap_text(LEGAL_NOTICE, 7.0, 595.28 - 60.0);
+        assert!(notice_lines.len() >= 3 && notice_lines.len() <= 5);
+        let map_top = 841.89 - 30.0 - 6.0 - 26.0;
+        let map_bottom = 30.0 + notice_lines.len() as f64 * 8.6 + 22.0;
+        assert!(map_top - map_bottom > 72.0);
     }
 }

@@ -3,6 +3,10 @@ use sigm_core::geodesy::{Bbox, LatLng, format_ctm12, format_dms, path_length_m, 
 use sigm_core::types::{ActiveTool, CoordsFormat};
 use walkers::{Projector, lon_lat};
 
+/// Nota de tolerancia mostrada junto a las mediciones en "Mis datos".
+pub const MEASUREMENT_NOTE: &str =
+    "Mediciones sobre elipsoide GRS80. Áreas: aproximación authálica (error ≤ 0.01 % hasta 1°).";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Unit {
     #[default]
@@ -332,7 +336,10 @@ impl Tools {
             let projected = projector.unproject(pos.to_vec2());
             points.push(LatLng::new(projected.y(), projected.x()));
         }
-        let closed = matches!(self.active, ActiveTool::MeasureArea | ActiveTool::DrawPolygon);
+        let closed = matches!(
+            self.active,
+            ActiveTool::MeasureArea | ActiveTool::DrawPolygon
+        );
         draw_geometry(&painter, projector, &points, closed, color, fill);
 
         let label = match self.active {
@@ -478,7 +485,9 @@ fn screen_pos(projector: &Projector, point: LatLng) -> Option<egui::Pos2> {
 }
 
 fn first_screen(projector: &Projector, points: &[LatLng]) -> Option<egui::Pos2> {
-    points.first().and_then(|point| screen_pos(projector, *point))
+    points
+        .first()
+        .and_then(|point| screen_pos(projector, *point))
 }
 
 fn centroid(points: &[LatLng]) -> Option<LatLng> {
@@ -549,6 +558,33 @@ mod tests {
         tools.click(LatLng::new(4.6097, -74.0));
         let text = tools.summary().expect("summary");
         assert!(text.ends_with("km") || text.ends_with('m'));
+    }
+
+    #[test]
+    fn ctm12_format_coord_reports_out_of_domain() {
+        let text = format_coord(LatLng::new(40.0, -100.0), CoordsFormat::Ctm12);
+        assert_eq!(text, "Fuera de dominio CTM12");
+    }
+
+    #[test]
+    fn metric_text_uses_authalic_ellipsoidal_area() {
+        let square = Shape {
+            id: 1,
+            kind: Kind::Area,
+            name: "Cuadrado 1°".to_string(),
+            points: vec![
+                LatLng::new(4.0, -74.0),
+                LatLng::new(4.0, -73.0),
+                LatLng::new(5.0, -73.0),
+                LatLng::new(5.0, -74.0),
+            ],
+            label: None,
+            visible: true,
+        };
+        assert_eq!(
+            square.metric_text(Unit::Auto).as_deref(),
+            Some("12271.987 km²")
+        );
     }
 
     #[test]
