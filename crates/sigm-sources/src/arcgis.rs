@@ -56,6 +56,15 @@ pub const SIGM_SERVICES: [ArcgisService; 4] = [
     },
 ];
 
+#[derive(Debug, Clone)]
+struct ServiceDef {
+    id: String,
+    name: String,
+    url: String,
+    group: String,
+    order: u8,
+}
+
 pub fn service_group_label(group: &str) -> &str {
     match group {
         "tenencia" => "Títulos y Solicitudes",
@@ -199,7 +208,9 @@ struct RawService {
     #[serde(default)]
     copyright_text: Option<String>,
     #[serde(default)]
-    layers: Vec<RawLayer>,
+    layers: Option<Vec<RawLayer>>,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,19 +239,61 @@ pub struct ArcgisClient {
     http: reqwest::blocking::Client,
     cache_path: PathBuf,
     cache: Mutex<Option<(Instant, Vec<ArcgisLayerMeta>)>>,
+    services: Vec<ServiceDef>,
 }
 
 impl ArcgisClient {
     pub fn new(data_dir: impl AsRef<Path>) -> Result<Self, ArcgisError> {
+        Self::build(data_dir.as_ref(), None, HTTP_TIMEOUT)
+    }
+
+    pub fn with_config(
+        data_dir: impl AsRef<Path>,
+        base_url: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, ArcgisError> {
+        Self::build(data_dir.as_ref(), base_url, timeout)
+    }
+
+    pub fn with_base_url(data_dir: impl AsRef<Path>, base_url: &str) -> Result<Self, ArcgisError> {
+        Self::with_config(data_dir, Some(base_url), HTTP_TIMEOUT)
+    }
+
+    fn build(
+        data_dir: &Path,
+        base_url: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, ArcgisError> {
         let http = reqwest::blocking::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .user_agent("SIGM-Desktop/0.5")
+            .timeout(timeout)
+            .user_agent("SIGM-Desktop/0.6")
             .build()
             .map_err(|error| ArcgisError::Http(error.to_string()))?;
+        let services = SIGM_SERVICES
+            .iter()
+            .map(|service| {
+                let url = match base_url {
+                    Some(base) => service
+                        .url
+                        .strip_prefix(BASE_URL)
+                        .map(|suffix| format!("{}{suffix}", base.trim_end_matches('/')))
+                        .unwrap_or_else(|| service.url.to_string()),
+                    None => service.url.to_string(),
+                };
+                ServiceDef {
+                    id: service.id.to_string(),
+                    name: service.name.to_string(),
+                    url,
+                    group: service.group.to_string(),
+                    order: service.order,
+                }
+            })
+            .collect();
         Ok(Self {
             http,
-            cache_path: data_dir.as_ref().join("arcgis-catalog.json"),
+            cache_path: data_dir.join("arcgis-catalog.json"),
             cache: Mutex::new(None),
+            services,
         })
     }
 
@@ -271,7 +324,8 @@ impl ArcgisClient {
 
         let outcomes: Vec<Result<Vec<ArcgisLayerMeta>, ArcgisError>> =
             std::thread::scope(|scope| {
-                let handles: Vec<_> = SIGM_SERVICES
+                let handles: Vec<_> = self
+                    .services
                     .iter()
                     .map(|service| scope.spawn(|| self.fetch_service(service, &synced_at)))
                     .collect();
@@ -314,8 +368,8 @@ impl ArcgisClient {
         }
 
         results.sort_by(|a, b| {
-            let order_a = service_order(&a.service_id);
-            let order_b = service_order(&b.service_id);
+            let order_a = self.service_order(&a.service_id);
+            let order_b = self.service_order(&b.service_id);
             order_a.cmp(&order_b).then(a.layer_id.cmp(&b.layer_id))
         });
 
@@ -342,16 +396,30 @@ impl ArcgisClient {
         }
     }
 
+    fn service_order(&self, id: &str) -> u8 {
+        self.services
+            .iter()
+            .find(|service| service.id == id)
+            .map(|service| service.order)
+            .unwrap_or(99)
+    }
+
     fn fetch_service(
         &self,
-        service: &ArcgisService,
+        service: &ServiceDef,
         synced_at: &str,
     ) -> Result<Vec<ArcgisLayerMeta>, ArcgisError> {
         let raw: RawService = self.get_json(&format!("{}?f=json", service.url))?;
+        if let Some(error) = raw.error {
+            return Err(ArcgisError::Json(format!("ArcGIS devolvió error: {error}")));
+        }
+        let layers = raw
+            .layers
+            .ok_or_else(|| ArcgisError::Json("respuesta ArcGIS sin campo layers".into()))?;
         let copyright = raw.copyright_text.unwrap_or_default();
         let mut out = Vec::new();
 
-        for layer in raw.layers {
+        for layer in layers {
             let is_group = layer
                 .sub_layer_ids
                 .as_ref()
@@ -368,8 +436,8 @@ impl ArcgisClient {
                 service_url: service.url.to_string(),
                 layer_id: layer.id,
                 name: layer.name.unwrap_or_else(|| format!("Capa {}", layer.id)),
-                group: service.group.to_string(),
-                group_label: service_group_label(service.group).to_string(),
+                group: service.group.clone(),
+                group_label: service_group_label(&service.group).to_string(),
                 geometry,
                 min_scale: layer.min_scale.unwrap_or(0.0),
                 max_scale: layer.max_scale.unwrap_or(0.0),
@@ -532,14 +600,6 @@ impl ArcgisClient {
     }
 }
 
-fn service_order(service_id: &str) -> u8 {
-    SIGM_SERVICES
-        .iter()
-        .find(|service| service.id == service_id)
-        .map(|service| service.order)
-        .unwrap_or(99)
-}
-
 fn geometry_from_raw(raw: Option<&str>) -> Option<ArcgisGeometry> {
     let kind = raw.unwrap_or_default().to_lowercase();
     if kind.contains("polygon") {
@@ -659,7 +719,7 @@ struct RawQueryGeometry {
 pub fn fetch_image(url: &str, timeout: Duration) -> Result<Vec<u8>, ArcgisError> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .user_agent("SIGM-Desktop/0.5")
+        .user_agent("SIGM-Desktop/0.6")
         .build()
         .map_err(|error| ArcgisError::Http(error.to_string()))?;
     let response = client
@@ -921,7 +981,7 @@ impl WaybackClient {
     pub fn new() -> Result<Self, ArcgisError> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(15))
-            .user_agent("SIGM-Desktop/0.5")
+            .user_agent("SIGM-Desktop/0.6")
             .build()
             .map_err(|error| ArcgisError::Http(error.to_string()))?;
         Ok(Self {
@@ -1012,6 +1072,27 @@ fn parse_date(title: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_config_rewrites_service_urls_to_local_base() {
+        let dir = std::env::temp_dir().join(format!("sigm-arcgis-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let client = ArcgisClient::with_config(
+            &dir,
+            Some("http://127.0.0.1:9999"),
+            Duration::from_millis(200),
+        )
+        .expect("client");
+        assert_eq!(client.services.len(), SIGM_SERVICES.len());
+        assert!(
+            client
+                .services
+                .iter()
+                .all(|s| s.url.starts_with("http://127.0.0.1:9999/SIGM/"))
+        );
+        assert_eq!(client.services[0].id, "General_Base");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn services_are_distinct_and_ordered() {

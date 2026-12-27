@@ -1238,6 +1238,443 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    use crate::test_http::{MockServer, Reply};
+
+    fn anm_json(name: &str, offset: f64) -> String {
+        serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "id": 1,
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-74.05 + offset, 4.55], [-73.95 + offset, 4.55],
+                        [-73.95 + offset, 4.65], [-74.05 + offset, 4.65],
+                        [-74.05 + offset, 4.55]
+                    ]]
+                },
+                "properties": { "NOMBRE": name, "COD_DPTO": "11", "COD_MPIO": "11001" }
+            }]
+        })
+        .to_string()
+    }
+
+    fn anm_handler(
+        name: &'static str,
+        offset: f64,
+    ) -> impl Fn(&str) -> Reply + Send + Sync + 'static {
+        move |line: &str| {
+            if line.contains("returnCountOnly=true") {
+                Reply::ok(r#"{"count":1}"#)
+            } else {
+                Reply::ok(anm_json(name, offset))
+            }
+        }
+    }
+
+    fn live_client(server: &MockServer, timeout_ms: u64) -> AnmClient {
+        AnmClient::with_options(
+            server.url(),
+            Duration::from_millis(timeout_ms),
+            1,
+            Duration::ZERO,
+        )
+        .expect("cliente")
+    }
+
+    #[test]
+    fn http_sync_correct_response_publishes() {
+        let dir = temp_dir("http-sync-ok");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let server = MockServer::start(anm_handler("Antioquia", 0.0));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.updated, 1);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(db.layer_count("departamento").expect("count"), 1);
+        let state = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(state.availability, LayerAvailability::Available);
+        assert!(state.version_id.is_some());
+        let file = state.data_file.clone().expect("file");
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        let status = store
+            .statuses(&db)
+            .into_iter()
+            .find(|s| s.id == "departamento")
+            .expect("status");
+        assert!(status.synced);
+        assert!(status.age_seconds.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_http_500_preserves_previous_version() {
+        let dir = temp_dir("http-sync-500");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.updated, 1);
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+        let server500 = MockServer::start(|_line: &str| Reply::status(500, "caido"));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&server500, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.failed, 1);
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        let after = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("HTTP 500")
+        );
+        assert_eq!(after.availability, LayerAvailability::Available);
+        let file = before.data_file.clone().expect("file");
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        let status = store
+            .statuses(&db)
+            .into_iter()
+            .find(|s| s.id == "departamento")
+            .expect("status");
+        assert!(status.synced);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_timeout_preserves_previous_version() {
+        let dir = temp_dir("http-sync-timeout");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+        let slow = MockServer::start(|_line: &str| Reply::Delay(Duration::from_millis(400)));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&slow, 80),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.failed, 1);
+        let after = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty())
+        );
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_malformed_json_preserves_previous_version() {
+        let dir = temp_dir("http-sync-malformed");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+        let broken = MockServer::start(|_line: &str| Reply::ok("<html>no json</html>"));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&broken, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.failed, 1);
+        let after = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.to_lowercase().contains("json"))
+        );
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_partial_layers_one_ok_one_down() {
+        let dir = temp_dir("http-sync-partial-http");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let old_server = MockServer::start(|line: &str| {
+            if line.contains("returnCountOnly=true") {
+                Reply::ok(r#"{"count":1}"#)
+            } else if line.contains("/121/") {
+                Reply::ok(anm_json("ViejoDep", 0.0))
+            } else if line.contains("/122/") {
+                Reply::ok(anm_json("ViejoMun", 0.0))
+            } else {
+                Reply::status(404, "desconocido")
+            }
+        });
+        let ids = vec!["departamento".to_string(), "municipio".to_string()];
+        let first = run_sync(&mut db, &store, &live_client(&old_server, 1000), &ids, None);
+        assert_eq!(first.updated, 2);
+        let before_mun = db.layer_sync("municipio").expect("state").expect("row");
+        let new_server = MockServer::start(|line: &str| {
+            if line.contains("returnCountOnly=true") {
+                Reply::ok(r#"{"count":1}"#)
+            } else if line.contains("/121/") {
+                Reply::ok(anm_json("NuevoDep", 0.0))
+            } else if line.contains("/122/") {
+                Reply::status(500, "caido")
+            } else {
+                Reply::status(404, "desconocido")
+            }
+        });
+        let second = run_sync(&mut db, &store, &live_client(&new_server, 1000), &ids, None);
+        assert_eq!(second.updated, 1);
+        assert_eq!(second.failed, 1);
+        assert_eq!(db.search("NuevoDep", 10).expect("search").len(), 1);
+        assert_eq!(db.search("ViejoMun", 10).expect("search").len(), 1);
+        let after_mun = db.layer_sync("municipio").expect("state").expect("row");
+        assert_eq!(after_mun.version_id, before_mun.version_id);
+        assert_eq!(after_mun.last_success_at, before_mun.last_success_at);
+        assert_eq!(after_mun.availability, LayerAvailability::Available);
+        assert!(
+            after_mun
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("HTTP 500")
+        );
+        let file = before_mun.data_file.clone().expect("file");
+        assert!(dir.join("data/anm/layers").join(&file).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_incomplete_data_does_not_publish() {
+        let dir = temp_dir("http-sync-incomplete");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+        let incomplete = MockServer::start(|line: &str| {
+            if line.contains("returnCountOnly=true") {
+                Reply::ok(r#"{"count":5}"#)
+            } else {
+                Reply::ok(serde_json::json!({
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "id": 1,
+                            "geometry": {"type": "Polygon", "coordinates": [[[-74.05, 4.55], [-73.95, 4.55], [-73.95, 4.65], [-74.05, 4.65], [-74.05, 4.55]]]},
+                            "properties": {"NOMBRE": "A", "COD_DPTO": "11", "COD_MPIO": "11001"}
+                        },
+                        {
+                            "id": 2,
+                            "geometry": {"type": "Polygon", "coordinates": [[[-74.05, 4.55], [-73.95, 4.55], [-73.95, 4.65], [-74.05, 4.65], [-74.05, 4.55]]]},
+                            "properties": {"NOMBRE": "B", "COD_DPTO": "11", "COD_MPIO": "11001"}
+                        }
+                    ]
+                }).to_string())
+            }
+        });
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&incomplete, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.updated, 0);
+        let after = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("incompleta")
+        );
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_cache_recovery_after_failure() {
+        let dir = temp_dir("http-sync-cache");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+        let server500 = MockServer::start(|_line: &str| Reply::status(500, "caido"));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&server500, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.failed, 1);
+        let cached = store
+            .load_geojson(&db, "departamento")
+            .expect("geojson previo");
+        assert_eq!(cached.features.len(), 1);
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        let status = store
+            .statuses(&db)
+            .into_iter()
+            .find(|s| s.id == "departamento")
+            .expect("status");
+        assert_eq!(status.availability, LayerAvailability::Available);
+        assert!(status.synced);
+        assert_eq!(status.version_id, before.version_id);
+        assert!(status.last_error.is_some());
+        assert!(status.age_seconds.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_sync_persistence_failure_preserves_previous() {
+        let dir = temp_dir("http-sync-persist-http");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+        db.execute_batch(
+            "CREATE TRIGGER bloquea_departamento BEFORE INSERT ON features \
+             WHEN NEW.layer_id = 'departamento' BEGIN SELECT RAISE(ABORT, 'disco lleno'); END;",
+        )
+        .expect("trigger");
+        let new_server = MockServer::start(anm_handler("Nuevo", 0.0));
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &live_client(&new_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.failed, 1);
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        assert!(db.search("Nuevo", 10).expect("search").is_empty());
+        let after = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disco lleno")
+        );
+        let previous_file = before.data_file.clone().expect("file");
+        assert!(dir.join("data/anm/layers").join(&previous_file).exists());
+        let referenced: BTreeSet<String> = db
+            .all_layer_sync()
+            .expect("states")
+            .into_iter()
+            .filter_map(|state| state.data_file)
+            .collect();
+        if let Ok(entries) = fs::read_dir(dir.join("data/anm/layers")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".geojson") {
+                    assert!(
+                        referenced.contains(&name),
+                        "archivo sin referenciar: {name}"
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_recovery_cleans_interrupted_publication() {
+        let dir = temp_dir("http-recovery");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let ok_server = MockServer::start(anm_handler("Antioquia", 0.0));
+        run_sync(
+            &mut db,
+            &store,
+            &live_client(&ok_server, 1000),
+            &["departamento".into()],
+            None,
+        );
+        let state = db.layer_sync("departamento").expect("state").expect("row");
+        let referenced_file = state.data_file.clone().expect("file");
+        let orphan = store
+            .prepare_file("departamento", "interrumpida", b"{}")
+            .expect("prepare");
+        let orphan_path = dir.join("data/anm/layers").join(&orphan);
+        assert!(orphan_path.exists());
+        let report = store.recover(&db).expect("recover");
+        assert_eq!(report.orphans_removed, 1);
+        assert!(!orphan_path.exists());
+        assert!(dir.join("data/anm/layers").join(&referenced_file).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "live ANM API"]
     fn sync_departments_into_temp_db() {

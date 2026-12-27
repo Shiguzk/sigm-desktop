@@ -10,6 +10,7 @@ pub const PAGE_SIZE: usize = 2000;
 pub const SIMPLIFY: &str = "0.0004";
 const RETRIES: usize = 4;
 const TIMEOUT_SECS: u64 = 120;
+const RETRY_BACKOFF_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -196,6 +197,8 @@ pub enum AnmError {
     Http(String),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("respuesta incompleta: se esperaban {expected} registros y llegaron {received}")]
+    Incomplete { expected: usize, received: usize },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -260,22 +263,46 @@ impl DpaNames {
 pub struct AnmClient {
     client: reqwest::blocking::Client,
     base_url: String,
+    retries: usize,
+    retry_backoff: Duration,
 }
 
 impl AnmClient {
     pub fn new() -> Result<Self, AnmError> {
+        Self::with_options(
+            BASE_URL,
+            Duration::from_secs(TIMEOUT_SECS),
+            RETRIES,
+            Duration::from_millis(RETRY_BACKOFF_MS),
+        )
+    }
+
+    pub fn with_options(
+        base_url: impl Into<String>,
+        timeout: Duration,
+        retries: usize,
+        retry_backoff: Duration,
+    ) -> Result<Self, AnmError> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(TIMEOUT_SECS))
-            .user_agent("SIGM-Desktop/0.5")
+            .timeout(timeout)
+            .user_agent("SIGM-Desktop/0.6")
             .build()
             .map_err(|e| AnmError::Http(e.to_string()))?;
-        Ok(Self { client, base_url: BASE_URL.to_string() })
+        Ok(Self {
+            client,
+            base_url: base_url.into(),
+            retries: retries.max(1),
+            retry_backoff,
+        })
     }
 
     pub fn with_base_url(base_url: impl Into<String>) -> Result<Self, AnmError> {
-        let mut client = Self::new()?;
-        client.base_url = base_url.into();
-        Ok(client)
+        Self::with_options(
+            base_url,
+            Duration::from_secs(TIMEOUT_SECS),
+            RETRIES,
+            Duration::from_millis(RETRY_BACKOFF_MS),
+        )
     }
 
     fn query_url(
@@ -314,7 +341,7 @@ impl AnmClient {
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, url: reqwest::Url) -> Result<T, AnmError> {
         let mut last = String::from("sin intentos");
-        for attempt in 1..=RETRIES {
+        for attempt in 1..=self.retries {
             match self.client.get(url.clone()).send() {
                 Ok(response) if !response.status().is_success() => {
                     last = format!("HTTP {}", response.status());
@@ -325,8 +352,8 @@ impl AnmClient {
                 },
                 Err(error) => last = error.to_string(),
             }
-            if attempt < RETRIES {
-                std::thread::sleep(Duration::from_millis(attempt as u64 * 1500));
+            if attempt < self.retries && !self.retry_backoff.is_zero() {
+                std::thread::sleep(self.retry_backoff * attempt as u32);
             }
         }
         Err(AnmError::Http(last))
@@ -381,7 +408,17 @@ impl AnmClient {
             }
         }
 
-        Ok(GeoCollection { kind: "FeatureCollection".into(), features })
+        if offset < total {
+            return Err(AnmError::Incomplete {
+                expected: total,
+                received: features.len(),
+            });
+        }
+
+        Ok(GeoCollection {
+            kind: "FeatureCollection".into(),
+            features,
+        })
     }
 }
 
@@ -523,7 +560,9 @@ pub fn fields_for(def: &AnmLayerDef, props: &Map<String, Value>, dpa: &DpaNames)
                 municipios: if is_municipio {
                     text(props.get("NOMBRE"))
                 } else if is_vereda {
-                    dpa.municipality(&muni_code).map(str::to_string).unwrap_or(muni_code.clone())
+                    dpa.municipality(&muni_code)
+                        .map(str::to_string)
+                        .unwrap_or(muni_code.clone())
                 } else {
                     String::new()
                 },
@@ -546,7 +585,11 @@ fn tenure_fields(props: &Map<String, Value>) -> AnmFields {
             direct
         } else {
             let are = text(props.get("SPECIAL_RESERVE_AREA_ID"));
-            if are.is_empty() { String::new() } else { format!("ARE-{are}") }
+            if are.is_empty() {
+                String::new()
+            } else {
+                format!("ARE-{are}")
+            }
         }
     };
     let titular = text(first(props, &["SOLICITANTES_O_TITULARES", "TITULARES"]));
@@ -564,7 +607,11 @@ fn tenure_fields(props: &Map<String, Value>) -> AnmFields {
         titular.clone()
     } else {
         let client = text(props.get("CLIENT_ID"));
-        if client.is_empty() { String::new() } else { format!("Cliente {client}") }
+        if client.is_empty() {
+            String::new()
+        } else {
+            format!("Cliente {client}")
+        }
     };
     AnmFields {
         nombre: non_empty(titular).unwrap_or_else(|| expediente.clone()),
@@ -622,6 +669,30 @@ fn epoch_to_iso(value: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_with_options_applies_overrides() {
+        let client = AnmClient::with_options(
+            "http://127.0.0.1:1",
+            Duration::from_millis(150),
+            2,
+            Duration::ZERO,
+        )
+        .expect("cliente");
+        assert_eq!(client.base_url, "http://127.0.0.1:1");
+        assert_eq!(client.retries, 2);
+        assert!(client.retry_backoff.is_zero());
+    }
+
+    #[test]
+    fn incomplete_error_message_is_clear() {
+        let error = AnmError::Incomplete {
+            expected: 5,
+            received: 2,
+        };
+        assert!(error.to_string().contains("5"));
+        assert!(error.to_string().contains("2"));
+    }
 
     #[test]
     fn layer_defs_are_unique() {
@@ -691,14 +762,16 @@ mod tests {
             }],
         };
         dpa.remember("municipio", &collection);
-        let props = serde_json::json!({"NOMBRE": "Vereda Alta", "COD_MPIO": "05001", "COD_DPTO": "05"});
+        let props =
+            serde_json::json!({"NOMBRE": "Vereda Alta", "COD_MPIO": "05001", "COD_DPTO": "05"});
         let fields = fields_for(def, props.as_object().unwrap(), &dpa);
         assert_eq!(fields.municipios, "Medellín");
         assert_eq!(fields.departamentos, "05");
     }
 
     #[test]
-    fn epoch_to_iso_handles_invalid() {        assert_eq!(epoch_to_iso(None), None);
+    fn epoch_to_iso_handles_invalid() {
+        assert_eq!(epoch_to_iso(None), None);
         assert_eq!(epoch_to_iso(Some(&Value::String("nope".into()))), None);
         assert_eq!(
             epoch_to_iso(Some(&Value::from(0))).as_deref(),

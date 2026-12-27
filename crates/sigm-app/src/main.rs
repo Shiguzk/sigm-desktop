@@ -10,6 +10,9 @@ mod features;
 mod pdf;
 mod print;
 mod snap;
+#[cfg(test)]
+#[expect(dead_code, reason = "soporte de pruebas HTTP")]
+mod test_http;
 mod theme;
 mod tools;
 
