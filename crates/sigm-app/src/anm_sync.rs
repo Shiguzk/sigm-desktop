@@ -380,7 +380,7 @@ impl LayerSource for AnmClient {
     }
 }
 
-fn validate_position(value: &Value, index: usize) -> Result<(), String> {
+fn position_pair(value: &Value, index: usize) -> Result<(f64, f64), String> {
     let Some(pair) = value.as_array() else {
         return Err(format!("registro {index}: coordenada inválida"));
     };
@@ -396,7 +396,11 @@ fn validate_position(value: &Value, index: usize) -> Result<(), String> {
     if !(-180.0..=180.0).contains(&x) || !(-90.0..=90.0).contains(&y) {
         return Err(format!("registro {index}: coordenada fuera de rango"));
     }
-    Ok(())
+    Ok((x, y))
+}
+
+fn validate_position(value: &Value, index: usize) -> Result<(), String> {
+    position_pair(value, index).map(|_| ())
 }
 
 fn validate_positions(value: &Value, index: usize) -> Result<(), String> {
@@ -409,14 +413,78 @@ fn validate_positions(value: &Value, index: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_lines(value: &Value, index: usize) -> Result<(), String> {
+    let Some(lines) = value.as_array() else {
+        return Err(format!("registro {index}: líneas de coordenadas inválidas"));
+    };
+    for line in lines {
+        validate_positions(line, index)?;
+    }
+    Ok(())
+}
+
+fn normalized_key(value: f64) -> u64 {
+    let value = if value == 0.0 { 0.0 } else { value };
+    value.to_bits()
+}
+
+fn validate_ring(value: &Value, index: usize, ring_index: usize) -> Result<(), String> {
+    let Some(items) = value.as_array() else {
+        return Err(format!("registro {index}: anillo {ring_index} inválido"));
+    };
+    if items.len() < 4 {
+        return Err(format!(
+            "registro {index}: anillo {ring_index} requiere al menos 4 posiciones"
+        ));
+    }
+    let mut coords = Vec::with_capacity(items.len());
+    for item in items {
+        coords.push(position_pair(item, index)?);
+    }
+    let Some((&first, rest)) = coords.split_first() else {
+        return Err(format!(
+            "registro {index}: anillo {ring_index} requiere al menos 4 posiciones"
+        ));
+    };
+    let Some((&last, vertices)) = rest.split_last() else {
+        return Err(format!("registro {index}: anillo {ring_index} incompleto"));
+    };
+    if first != last {
+        return Err(format!("registro {index}: anillo {ring_index} sin cierre"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut repeated = false;
+    seen.insert((normalized_key(first.0), normalized_key(first.1)));
+    for &(x, y) in vertices {
+        let key = (normalized_key(x), normalized_key(y));
+        if !seen.insert(key) {
+            repeated = true;
+        }
+    }
+    if seen.len() < 3 {
+        return Err(format!(
+            "registro {index}: anillo {ring_index} requiere al menos 3 vértices distintos"
+        ));
+    }
+    if repeated {
+        return Err(format!(
+            "registro {index}: anillo {ring_index} con posiciones repetidas"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_rings(value: &Value, index: usize) -> Result<(), String> {
     let Some(rings) = value.as_array() else {
         return Err(format!(
             "registro {index}: anillos de coordenadas inválidos"
         ));
     };
-    for ring in rings {
-        validate_positions(ring, index)?;
+    if rings.is_empty() {
+        return Err(format!("registro {index}: polígono sin anillos"));
+    }
+    for (ring_index, ring) in rings.iter().enumerate() {
+        validate_ring(ring, index, ring_index)?;
     }
     Ok(())
 }
@@ -425,6 +493,9 @@ fn validate_polygons(value: &Value, index: usize) -> Result<(), String> {
     let Some(polygons) = value.as_array() else {
         return Err(format!("registro {index}: polígonos inválidos"));
     };
+    if polygons.is_empty() {
+        return Err(format!("registro {index}: multipolígono sin polígonos"));
+    }
     for polygon in polygons {
         validate_rings(polygon, index)?;
     }
@@ -451,7 +522,8 @@ pub fn validate_collection(collection: &GeoCollection) -> Result<(), String> {
         match kind {
             "Point" => validate_position(coordinates, index)?,
             "MultiPoint" | "LineString" => validate_positions(coordinates, index)?,
-            "MultiLineString" | "Polygon" => validate_rings(coordinates, index)?,
+            "MultiLineString" => validate_lines(coordinates, index)?,
+            "Polygon" => validate_rings(coordinates, index)?,
             "MultiPolygon" => validate_polygons(coordinates, index)?,
             other => {
                 return Err(format!(
@@ -831,6 +903,244 @@ mod tests {
 
     fn raw_collection(name: &str) -> Vec<u8> {
         serde_json::to_vec(&sample_collection(name)).expect("json")
+    }
+
+    fn collection_from_geometries(geometries: Vec<Value>) -> GeoCollection {
+        GeoCollection {
+            kind: "FeatureCollection".into(),
+            features: geometries
+                .into_iter()
+                .enumerate()
+                .map(|(i, geometry)| GeoFeature {
+                    id: Some(Value::from(i + 1)),
+                    geometry: Some(geometry),
+                    properties: Some(
+                        serde_json::json!({ "NOMBRE": format!("F{i}"), "COD_DPTO": "11", "COD_MPIO": "11001" })
+                            .as_object()
+                            .expect("objeto")
+                            .clone(),
+                    ),
+                })
+                .collect(),
+        }
+    }
+
+    fn collection_from_geometry(geometry: Value) -> GeoCollection {
+        collection_from_geometries(vec![geometry])
+    }
+
+    fn valid_outer_ring() -> Value {
+        serde_json::json!([
+            [-74.05, 4.55],
+            [-73.95, 4.55],
+            [-73.95, 4.65],
+            [-74.05, 4.65],
+            [-74.05, 4.55]
+        ])
+    }
+
+    fn valid_hole_ring() -> Value {
+        serde_json::json!([
+            [-74.02, 4.58],
+            [-73.98, 4.58],
+            [-73.98, 4.62],
+            [-74.02, 4.62],
+            [-74.02, 4.58]
+        ])
+    }
+
+    #[test]
+    fn validate_collection_accepts_valid_closed_ring_with_hole() {
+        let collection = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [valid_outer_ring(), valid_hole_ring()]
+        }));
+        assert!(validate_collection(&collection).is_ok());
+    }
+
+    #[test]
+    fn validate_collection_rejects_ring_without_closure() {
+        let collection = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-73.95, 4.65],
+                [-74.05, 4.65]
+            ]]
+        }));
+        let error = validate_collection(&collection).expect_err("anillo sin cierre");
+        assert!(error.contains("sin cierre"), "error={error}");
+    }
+
+    #[test]
+    fn validate_collection_rejects_ring_with_fewer_than_four_positions() {
+        let collection = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-74.05, 4.55]
+            ]]
+        }));
+        let error = validate_collection(&collection).expect_err("anillo corto");
+        assert!(error.contains("al menos 4 posiciones"), "error={error}");
+    }
+
+    #[test]
+    fn validate_collection_rejects_ring_with_repeated_positions() {
+        let collection = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-73.95, 4.55],
+                [-73.95, 4.65],
+                [-74.05, 4.55]
+            ]]
+        }));
+        let error = validate_collection(&collection).expect_err("posiciones repetidas");
+        assert!(error.contains("repetidas"), "error={error}");
+    }
+
+    #[test]
+    fn validate_collection_rejects_ring_with_fewer_than_three_distinct_vertices() {
+        let collection = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-74.05, 4.55]
+            ]]
+        }));
+        let error = validate_collection(&collection).expect_err("dos vértices distintos");
+        assert!(
+            error.contains("al menos 3 vértices distintos"),
+            "error={error}"
+        );
+    }
+
+    #[test]
+    fn validate_collection_rejects_invalid_hole() {
+        let collection = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                valid_outer_ring(),
+                [[-74.02, 4.58], [-73.98, 4.58], [-73.98, 4.62]]
+            ]
+        }));
+        let error = validate_collection(&collection).expect_err("agujero inválido");
+        assert!(error.contains("anillo 1"), "error={error}");
+        assert!(error.contains("al menos 4 posiciones"), "error={error}");
+    }
+
+    #[test]
+    fn validate_collection_rejects_invalid_polygon_structure() {
+        let empty = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": []
+        }));
+        assert!(validate_collection(&empty).is_err());
+        let non_ring = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[-74.05, 4.55], [-73.95, 4.55], [-73.95, 4.65]]
+        }));
+        assert!(validate_collection(&non_ring).is_err());
+        let not_array = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": "invalido"
+        }));
+        assert!(validate_collection(&not_array).is_err());
+    }
+
+    #[test]
+    fn validate_collection_rejects_invalid_multipolygon() {
+        let invalid_second = collection_from_geometry(serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [
+                [valid_outer_ring()],
+                [[
+                    [-74.05, 4.55],
+                    [-73.95, 4.55],
+                    [-73.95, 4.65],
+                    [-74.05, 4.65]
+                ]]
+            ]
+        }));
+        let error = validate_collection(&invalid_second).expect_err("multipolígono inválido");
+        assert!(error.contains("sin cierre"), "error={error}");
+        let empty = collection_from_geometry(serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": []
+        }));
+        assert!(validate_collection(&empty).is_err());
+        let missing_ring = collection_from_geometry(serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": [[]]
+        }));
+        assert!(validate_collection(&missing_ring).is_err());
+    }
+
+    #[test]
+    fn validate_collection_rejects_collection_with_valid_and_invalid_geometries() {
+        let valid = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [valid_outer_ring()]
+        });
+        let invalid = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-73.95, 4.65],
+                [-74.05, 4.65]
+            ]]
+        });
+        assert!(validate_collection(&collection_from_geometry(valid.clone())).is_ok());
+        assert!(validate_collection(&collection_from_geometry(invalid.clone())).is_err());
+        let mixed = collection_from_geometries(vec![valid, invalid]);
+        let error = validate_collection(&mixed).expect_err("colección mixta inválida");
+        assert!(error.contains("registro 1"), "error={error}");
+    }
+
+    #[test]
+    fn validate_collection_accepts_valid_anm_data() {
+        let collection = collection_from_geometries(vec![
+            serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [valid_outer_ring(), valid_hole_ring()]
+            }),
+            serde_json::json!({
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [valid_outer_ring()],
+                    [
+                        [[-73.5, 4.0], [-73.4, 4.0], [-73.4, 4.1], [-73.5, 4.1], [-73.5, 4.0]],
+                        [[-73.47, 4.03], [-73.43, 4.03], [-73.43, 4.07], [-73.47, 4.07], [-73.47, 4.03]]
+                    ]
+                ]
+            }),
+            serde_json::json!({ "type": "Point", "coordinates": [-74.1, 4.6] }),
+            serde_json::json!({ "type": "MultiPoint", "coordinates": [[-74.1, 4.6], [-74.2, 4.7]] }),
+            serde_json::json!({ "type": "LineString", "coordinates": [[-74.1, 4.6], [-74.2, 4.7]] }),
+            serde_json::json!({
+                "type": "MultiLineString",
+                "coordinates": [[[-74.1, 4.6], [-74.2, 4.7]], [[-73.9, 4.5], [-73.8, 4.6]]]
+            }),
+            serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[
+                    [-74.05, 4.55, 100.0],
+                    [-73.95, 4.55, 100.0],
+                    [-73.95, 4.65, 100.0],
+                    [-74.05, 4.65, 100.0],
+                    [-74.05, 4.55, 100.0]
+                ]]
+            }),
+        ]);
+        assert!(validate_collection(&collection).is_ok());
     }
 
     #[test]
@@ -1232,6 +1542,97 @@ mod tests {
                 .expect("row")
                 .availability,
             LayerAvailability::Unavailable
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_rejects_invalid_geometry_before_publish() {
+        let dir = temp_dir("sync-invalid-ring");
+        let mut db = Db::open(dir.join("sigm.sqlite")).expect("db");
+        let store = AnmStore::new(&dir);
+        let invalid = collection_from_geometry(serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [-74.05, 4.55],
+                [-73.95, 4.55],
+                [-73.95, 4.65],
+                [-74.05, 4.65]
+            ]]
+        }));
+        let invalid_source = FakeSource {
+            responses: BTreeMap::from([("departamento".to_string(), Ok(invalid.clone()))]),
+        };
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &invalid_source,
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.updated, 0);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(db.layer_count("departamento").expect("count"), 0);
+        let state = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(state.availability, LayerAvailability::Unavailable);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sin cierre")
+        );
+        assert!(state.data_file.is_none());
+        let files: Vec<_> = fs::read_dir(dir.join("data/anm/layers"))
+            .expect("layers")
+            .flatten()
+            .collect();
+        assert!(files.is_empty());
+
+        let valid_source = FakeSource {
+            responses: BTreeMap::from([(
+                "departamento".to_string(),
+                Ok(named_collection("Antioquia", 0.0)),
+            )]),
+        };
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &valid_source,
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.updated, 1);
+        assert_eq!(summary.failed, 0);
+        let before = db.layer_sync("departamento").expect("state").expect("row");
+
+        let summary = run_sync(
+            &mut db,
+            &store,
+            &invalid_source,
+            &["departamento".into()],
+            None,
+        );
+        assert_eq!(summary.updated, 0);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(db.layer_count("departamento").expect("count"), 1);
+        assert_eq!(db.search("Antioquia", 10).expect("search").len(), 1);
+        let after = db.layer_sync("departamento").expect("state").expect("row");
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert_eq!(after.version_id, before.version_id);
+        assert_eq!(after.last_success_at, before.last_success_at);
+        assert_eq!(after.data_file, before.data_file);
+        assert!(
+            after
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sin cierre")
+        );
+        assert!(
+            dir.join("data/anm/layers")
+                .join(before.data_file.as_ref().expect("file"))
+                .exists()
         );
         let _ = fs::remove_dir_all(&dir);
     }
