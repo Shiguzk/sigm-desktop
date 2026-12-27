@@ -2757,6 +2757,9 @@ impl SigmApp {
         let mut zoom_bbox = None;
         for shape in self.tools.shapes() {
             let metric = shape.metric_text(self.tools.unit);
+            let area_outside_domain = shape
+                .area_evaluation()
+                .is_some_and(|evaluation| !evaluation.is_within_domain());
             theme::card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let mut vis = shape.visible;
@@ -2766,7 +2769,11 @@ impl SigmApp {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(&shape.name).strong());
                         if let Some(m) = metric {
-                            ui.weak(m);
+                            if area_outside_domain {
+                                ui.colored_label(theme::ACCENT, m);
+                            } else {
+                                ui.weak(m);
+                            }
                         }
                     });
                     with_layout_right(ui, |ui| {

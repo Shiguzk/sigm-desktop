@@ -1,4 +1,5 @@
 pub mod geodesy;
+pub mod hash;
 pub mod legal;
 pub mod time;
 pub mod types;

@@ -194,8 +194,18 @@ fn arcgis_correct_response_caches_catalog() {
     assert_eq!(outcome.source, CatalogSource::Live);
     assert_eq!(outcome.state, CatalogState::LiveComplete);
     assert_eq!(outcome.cached_services, 0);
-    assert!(outcome.saved_at.is_some());
-    assert_eq!(outcome.last_complete_at, outcome.saved_at);
+    let saved_at = outcome.saved_at.as_deref().expect("saved_at");
+    assert!(!saved_at.is_empty());
+    let stored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("arcgis-catalog.json")).expect("leer cache"),
+    )
+    .expect("json cache");
+    assert_eq!(stored["saved_at"].as_str(), Some(saved_at));
+    assert_eq!(
+        stored["last_complete_at"].as_str(),
+        outcome.last_complete_at.as_deref()
+    );
+    assert_eq!(outcome.last_complete_at.as_deref(), Some(saved_at));
     assert!(dir.join("arcgis-catalog.json").exists());
     assert!(!dir.join("arcgis-catalog.json.tmp").exists());
     assert!(

@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sigm_core::hash::{fnv1a64_hex, is_legacy_fnv1a64_hex, sha256_hex};
 use sigm_core::time::{now_iso, parse_iso_utc_millis, unix_millis_to_iso_datetime};
 use sigm_data::{Db, FeatureRecord, LayerAvailability, LayerSyncState};
 use sigm_sources::anm::{
@@ -69,12 +70,18 @@ pub struct RecoveryReport {
 }
 
 pub fn content_version(raw: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in raw {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    sha256_hex(raw)
+}
+
+/// Comprueba si `raw` corresponde a `version_id`.
+///
+/// Acepta el SHA-256 actual (64 hex) y, por compatibilidad con archivos
+/// versionados por 0.6.0, también el FNV-1a de 64 bits legado (16 hex).
+fn version_matches(raw: &[u8], version_id: &str) -> bool {
+    if content_version(raw) == version_id {
+        return true;
     }
-    format!("{hash:016x}")
+    is_legacy_fnv1a64_hex(version_id) && fnv1a64_hex(raw) == version_id
 }
 
 pub fn freshness_label(age_seconds: Option<u64>) -> String {
@@ -268,8 +275,8 @@ impl AnmStore {
                 format!("{data_file} contiene geometrías inválidas: {error}"),
             ));
         }
-        let actual = content_version(&raw);
-        if actual != version_id {
+        if !version_matches(&raw, version_id) {
+            let actual = content_version(&raw);
             return Err((
                 RecoveryIssueKind::HashMismatch,
                 format!("{data_file} tiene hash {actual}, se esperaba {version_id}"),
@@ -1317,7 +1324,13 @@ mod tests {
         store.ensure().expect("ensure");
         let raw = raw_collection("Antioquia");
         let version = content_version(&raw);
-        assert_eq!(version, content_version(&raw));
+        assert_eq!(
+            content_version(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(version, sigm_core::hash::sha256_hex(&raw));
+        assert_eq!(version.len(), 64);
+        assert!(version.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(version, content_version(b"otra cosa"));
         let file = store
             .prepare_file("departamento", &version, &raw)
@@ -1350,6 +1363,40 @@ mod tests {
                 .features
                 .len(),
             1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_file_rejects_same_size_existing_file_with_different_content() {
+        let dir = temp_dir("prepare-same-size");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let version = content_version(&raw);
+        let name = format!("departamento.{version}.geojson");
+        let dest = dir.join("data/anm/layers").join(&name);
+        let mut tampered = raw.clone();
+        let middle = tampered.len() / 2;
+        tampered[middle] ^= 0xff;
+        assert_eq!(tampered.len(), raw.len());
+        assert_ne!(tampered, raw);
+        fs::write(&dest, &tampered).expect("archivo existente distinto");
+        let file = store
+            .prepare_file("departamento", &version, &raw)
+            .expect("prepare");
+        assert_eq!(file, name);
+        assert_eq!(fs::read(&dest).expect("leer destino"), raw);
+        assert!(
+            !dir.join("data/anm/staging")
+                .join(format!("{name}.tmp"))
+                .exists()
+        );
+        assert_eq!(
+            fs::read_dir(dir.join("data/anm/staging"))
+                .expect("staging")
+                .count(),
+            0
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1449,7 +1496,10 @@ mod tests {
         let store = AnmStore::new(&dir);
         store.ensure().expect("ensure");
         let raw = raw_collection("Antioquia");
+        let expected_version = content_version(&raw);
+        assert_eq!(expected_version.len(), 64);
         let file = publish_test_layer(&store, &db, "departamento", &raw);
+        assert_eq!(file, format!("departamento.{expected_version}.geojson"));
         let report = store.recover(&db).expect("recover");
         assert!(report.issues.is_empty(), "issues={:?}", report.issues);
         assert_eq!(report.orphans_removed, 0);
@@ -1471,6 +1521,63 @@ mod tests {
                 .features
                 .len(),
             1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_accepts_legacy_fnv1a64_version_and_rejects_tampering() {
+        let dir = temp_dir("recover-legacy-fnv");
+        let db = Db::open_in_memory().expect("db");
+        let store = AnmStore::new(&dir);
+        store.ensure().expect("ensure");
+        let raw = raw_collection("Antioquia");
+        let legacy_version = fnv1a64_hex(&raw);
+        assert_eq!(legacy_version.len(), 16);
+        let file = store
+            .prepare_file("departamento", &legacy_version, &raw)
+            .expect("prepare legacy");
+        assert_eq!(file, format!("departamento.{legacy_version}.geojson"));
+        let state = LayerSyncState {
+            layer_id: "departamento".into(),
+            source: "fuente".into(),
+            availability: LayerAvailability::Available,
+            version_id: Some(legacy_version.clone()),
+            data_file: Some(file.clone()),
+            features: 1,
+            bytes: raw.len() as u64,
+            last_attempt_at: Some(now_iso()),
+            last_success_at: Some(now_iso()),
+            last_error: None,
+        };
+        db.save_layer_sync(&state).expect("estado");
+        let report = store.recover(&db).expect("recover");
+        assert!(report.issues.is_empty(), "issues={:?}", report.issues);
+        let after = db
+            .layer_sync("departamento")
+            .expect("estado")
+            .expect("fila");
+        assert_eq!(after.availability, LayerAvailability::Available);
+        assert_eq!(after.version_id.as_deref(), Some(legacy_version.as_str()));
+        assert_eq!(after.data_file.as_deref(), Some(file.as_str()));
+        assert_eq!(
+            store
+                .load_geojson(&db, "departamento")
+                .expect("cargar")
+                .features
+                .len(),
+            1
+        );
+        fs::write(
+            dir.join("data/anm/layers").join(&file),
+            raw_collection("Otro"),
+        )
+        .expect("alterar archivo legado");
+        assert_layer_marked_for_resync(
+            &store,
+            &db,
+            "departamento",
+            RecoveryIssueKind::HashMismatch,
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1924,8 +2031,14 @@ mod tests {
             .expect("existe");
         assert_eq!(state.availability, LayerAvailability::Available);
         assert_eq!(state.features, 1);
-        assert!(state.version_id.is_some());
-        let file = state.data_file.expect("file");
+        let version = state.version_id.as_deref().expect("version");
+        assert_eq!(version.len(), 64);
+        assert!(version.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let file = state.data_file.clone().expect("file");
+        assert_eq!(file, format!("departamento.{version}.geojson"));
+        let stored =
+            fs::read(dir.join("data/anm/layers").join(&file)).expect("leer archivo publicado");
+        assert_eq!(content_version(&stored), version);
         assert!(dir.join("data/anm/layers").join(file).exists());
         assert_eq!(db.layer_count("departamento").expect("count"), 1);
         let events: Vec<SyncEvent> = rx.try_iter().collect();

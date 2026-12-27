@@ -1481,10 +1481,17 @@ mod tests {
         let cached = client.read_cache().expect("cache");
         assert_eq!(cached.layers.len(), 1);
         assert_eq!(cached.saved_at, "2026-12-26T10:00:00Z");
+        assert!(!cached.saved_at.is_empty());
         assert_eq!(
             cached.services["General_Base"].saved_at,
             "2026-12-26T10:00:00Z"
         );
+        let raw_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("arcgis-catalog.json")).expect("leer catalogo"),
+        )
+        .expect("json catalogo");
+        assert_eq!(raw_json["saved_at"], "2026-12-26T10:00:00Z");
+        assert_eq!(raw_json["last_complete_at"], "2026-12-26T10:00:00Z");
         std::fs::write(dir.join("arcgis-catalog.json"), "roto").expect("corrupt");
         assert!(client.read_cache().is_none());
         let _ = std::fs::remove_dir_all(&dir);
