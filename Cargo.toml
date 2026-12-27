@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sigm-core",
+    "crates/sigm-data",
+    "crates/sigm-sources",
+    "crates/sigm-map",
+    "crates/sigm-app",
+]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[workspace.dependencies]
+sigm-core = { path = "crates/sigm-core" }
+sigm-data = { path = "crates/sigm-data" }
+sigm-sources = { path = "crates/sigm-sources" }
+sigm-map = { path = "crates/sigm-map" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

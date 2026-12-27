@@ -1,0 +1,23 @@
+[package]
+name = "sigm-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sigm-desktop"
+path = "src/main.rs"
+
+[dependencies]
+sigm-core = { workspace = true }
+sigm-data = { workspace = true }
+sigm-map = { workspace = true }
+sigm-sources = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+eframe = "0.37"
+walkers = { version = "0.65", features = ["pmtiles"] }
+earcutr = "0.5"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
