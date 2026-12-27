@@ -12,14 +12,15 @@ El objetivo es doble: practicar Rust y arquitectura de software construyendo una
 
 ## Estado
 
-**Versión 0.6.0 — experimental y en desarrollo activo.**
+**Versión 0.6.0 — experimental y en desarrollo activo. Estabilización 0.6.x integrada en `main` (sin release nuevo).**
 
 - Workspace Rust con 5 crates, edition 2024.
-- Verificado en Windows 11 x64: `cargo test --workspace --locked` (111 pruebas OK, 0 fallos, 5 ignoradas), `cargo clippy --workspace --all-targets -- -D warnings` sin warnings y `cargo build --release -p sigm-app --locked` correcto.
-- Instalador Windows x64: `dist\SIGM-Desktop-0.6.0-setup-x64.exe`, generado con [`scripts/build_installer.ps1`](scripts/build_installer.ps1) (requiere Inno Setup 6). Instalación silenciosa, `--self-check`, arranque de la GUI y desinstalación verificados en perfil limpio local y en un runner Windows x64 limpio de GitHub Actions (`windows-latest`, workflow `CI`, job `Instalador Windows x64`) con [`scripts/test_installer.ps1`](scripts/test_installer.ps1).
+- Verificado en Windows 11 x64: `cargo test --workspace --locked` (183 pruebas OK, 0 fallos, 5 ignoradas), `cargo clippy --workspace --all-targets --all-features -- -D warnings` sin warnings y `cargo fmt --all -- --check` sin diferencias.
+- Estabilización 0.6.x (fases 1–7): geometrías con agujeros y selección correcta, caché ArcGIS completa/parcial recuperable, límites geodésicos explícitos (área con garantía solo dentro del dominio ≤ 1° en lat/lng sin cruzar el antimeridiano), validación estricta de GeoJSON, SQLite con versión real e integridad verificable, recuperación de archivos y hash SHA-256 con compatibilidad FNV-1a legada, gates de CI/instalador y pie legal de exportaciones. Detalle en [`docs/NOTAS-ESTABILIZACION-0.6.x.md`](docs/NOTAS-ESTABILIZACION-0.6.x.md) y evidencia en [`docs/VERIFICACION-ESTABILIZACION-0.6.x.md`](docs/VERIFICACION-ESTABILIZACION-0.6.x.md).
+- Instalador Windows x64 de la base 0.6.0: `dist\SIGM-Desktop-0.6.0-setup-x64.exe`, generado con [`scripts/build_installer.ps1`](scripts/build_installer.ps1) (requiere Inno Setup 6). Instalación silenciosa, `--self-check`, arranque de la GUI y desinstalación verificados en perfil limpio local y en un runner Windows x64 limpio de GitHub Actions (`windows-latest`, workflow `CI`, job `Instalador Windows x64`) con [`scripts/test_installer.ps1`](scripts/test_installer.ps1).
 - El binario de release abre y responde en Windows.
 
-Detalle de funcionalidades, verificación y límites en [`STATUS.md`](STATUS.md). Evidencia consolidada en [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md) e informe del instalador en [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md).
+Detalle de funcionalidades, verificación y límites en [`STATUS.md`](STATUS.md). Evidencia de la base 0.6.0 en [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md), de la estabilización 0.6.x en [`docs/VERIFICACION-ESTABILIZACION-0.6.x.md`](docs/VERIFICACION-ESTABILIZACION-0.6.x.md) e informe del instalador en [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md).
 
 ## Guía de uso
 
@@ -66,7 +67,7 @@ Capturas de la aplicación real con datos sintéticos de ejemplo; detalles y pro
 
 ```text
 crates/
-  sigm-core/      Geodesía (Web Mercator, CTM12, distancias y áreas), tipos y tiempo
+  sigm-core/      Geodesía (Web Mercator, CTM12, distancias y áreas), tipos, tiempo y hash SHA-256
   sigm-data/      Persistencia SQLite: features, búsqueda FTS5, proyectos y preferencias
   sigm-sources/   Clientes de servicios ANM/ArcGIS y catálogo de capas
   sigm-map/       Viewport y matemática de mapa
@@ -111,6 +112,8 @@ Ninguna variable es obligatoria. Ver [`.env.example`](.env.example):
 - [`STATUS.md`](STATUS.md): estado funcional, verificación reciente y límites conocidos.
 - [`docs/GUIA-DE-USO.md`](docs/GUIA-DE-USO.md): guía de uso de la aplicación.
 - [`docs/VERIFICACION-0.6.0.md`](docs/VERIFICACION-0.6.0.md): verificación técnica consolidada de la versión 0.6.0.
+- [`docs/NOTAS-ESTABILIZACION-0.6.x.md`](docs/NOTAS-ESTABILIZACION-0.6.x.md): cambios implementados y verificados de la estabilización 0.6.x por fase.
+- [`docs/VERIFICACION-ESTABILIZACION-0.6.x.md`](docs/VERIFICACION-ESTABILIZACION-0.6.x.md): comandos, resultados y conteo final de pruebas de la estabilización 0.6.x.
 - [`docs/INSTALADOR-VERIFICACION.md`](docs/INSTALADOR-VERIFICACION.md): verificación del instalador Windows x64.
 - [`docs/CAPTURAS.md`](docs/CAPTURAS.md): capturas PNG y GIF de la aplicación real.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): cómo reportar problemas o proponer cambios.

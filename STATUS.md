@@ -1,12 +1,18 @@
 # SIGM Desktop — Estado de ejecución
 
-**Actualizado:** 2026-12-26 (v0.6.0, en desarrollo; sin release publicado)  
-**Fase:** **M0 cerrada (FPS medido)** · M1 avanzada · **M2 ampliada (datos núcleo + 121 capas de contexto)** · **M4 ampliada (proyectos/escenas, estilo por capa ANM, identificadores de cuadrícula)** · M5 parcial · M6 (importación GPX/KML/KMZ, medidas en el mapa, estilo por figura, mapas base HD, opacidades independientes, cuadrícula visible y snap sobre servicios)  
-**Workspace:** `E:\Dev\sigm-desktop`
+**Actualizado:** 2026-12-27 (Rust 0.6.x: base 0.6.0 + estabilización 0.6.x integrada en `main`; sin release nuevo)
+**Estado actual:** workspace **Rust 0.6.x** (5 crates, edition 2024). Las fases 1–7 de la estabilización 0.6.x están integradas en `main` sobre la base 0.6.0; la versión del workspace sigue siendo `0.6.0`.
+**Historial heredado:** todo lo que aparece desde «Versión 0.4.1» hacia abajo (etapas M0–M6, app Electron/Node, SQLite de Electron, releases portables anteriores) es historial heredado de versiones anteriores y **no** describe la arquitectura ni el estado actual. La app actual es Rust nativo con `egui`/`eframe`.
 
-## Estado 0.6.0
+## Estado 0.6.x actual
 
-La versión **0.6.0** está completa en el workspace Rust (5 crates, edition 2024), verificada localmente en Windows 11 x64 y en un runner Windows x64 limpio de GitHub Actions (`windows-latest`). El contenido inferior de este archivo describe la versión 0.4.1 y se conserva como historial.
+- Estabilización 0.6.x (fases 0–7) integrada en `main`: geometrías con agujeros y selección, caché ArcGIS completa/parcial recuperable, precisión geodésica delimitada (área con garantía solo con extensión ≤ 1° en lat y lng sin cruzar el antimeridiano; fuera de dominio es estimación sin garantía), validación estricta de GeoJSON, SQLite con versión real e integridad verificable, recuperación de archivos y hash SHA-256 con compatibilidad FNV-1a legada, CI/instalador y pie legal completo en exportaciones.
+- Verificación de la estabilización (2026-12-27): `cargo fmt --all -- --check` OK, `cargo clippy --workspace --all-targets --all-features -- -D warnings` sin warnings y `cargo test --workspace --locked` con **183 pruebas OK, 0 fallos, 5 ignoradas**. Detalle en [`docs/VERIFICACION-ESTABILIZACION-0.6.x.md`](docs/VERIFICACION-ESTABILIZACION-0.6.x.md) y cambios en [`docs/NOTAS-ESTABILIZACION-0.6.x.md`](docs/NOTAS-ESTABILIZACION-0.6.x.md).
+- Sin dependencias Cargo nuevas; `Cargo.toml` y `Cargo.lock` conservan la versión `0.6.0`.
+
+## Base 0.6.0 (historial inmediato)
+
+La versión **0.6.0** está completa en el workspace Rust (5 crates, edition 2024), verificada localmente en Windows 11 x64 y en un runner Windows x64 limpio de GitHub Actions (`windows-latest`). La sección «Versión 0.4.1» y las siguientes describen versiones anteriores (incluidas M0–M6 y la app Electron) y se conservan como historial heredado.
 
 | Etapa | Estado | Gate |
 |---|---|---|

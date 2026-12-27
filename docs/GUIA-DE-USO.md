@@ -119,9 +119,10 @@ Diferencia clave:
 
 ### Estados del catálogo ArcGIS
 
-- **Catálogo en vivo:** se muestran `Catálogo en vivo — última consulta <fecha>` cuando los servicios respondieron correctamente.
-- **Catálogo en caché:** si no se pudo contactar ArcGIS y existe `arcgis-catalog.json`, se muestra `Catálogo en caché (guardado <saved_at>). No se pudo contactar ArcGIS; se muestran capas almacenadas.` El valor `saved_at` es la fecha de guardado del catálogo. La caché es de metadatos: las capas se siguen solicitando en línea al seleccionarlas.
-- **Catálogo parcial:** si algunos servicios respondieron y otros no, se muestra `Catálogo parcial: N servicios sin respuesta.` Se listan las capas disponibles, pero el catálogo no está completo.
+- **Catálogo en vivo completo:** se muestra `Catálogo en vivo — última consulta <fecha>` cuando los cuatro servicios respondieron correctamente.
+- **Catálogo parcial:** si algunos servicios respondieron y otros no, se muestra `Catálogo parcial: N servicios sin respuesta.` (y, si hubo datos recuperados de la caché para otros servicios, `Se muestran datos en caché de M servicios.`). Se listan las capas disponibles, pero el catálogo no está completo.
+- **Catálogo en caché completo:** si no se pudo contactar ArcGIS y `arcgis-catalog.json` cubre todos los servicios, se muestra `Catálogo en caché (última actualización completa <saved_at>). No se pudo contactar ArcGIS; los datos mostrados pueden estar desactualizados.` El valor `saved_at` es la fecha de la última actualización completa. La caché es de metadatos: las capas se siguen solicitando en línea al seleccionarlas.
+- **Catálogo en caché parcial:** si la caché solo cubre algunos servicios, se muestra `Catálogo en caché parcial (guardado <saved_at>). No se pudo contactar ArcGIS; faltan N servicios y los datos pueden estar desactualizados.` Una consulta parcial no sobrescribe la última entrada ni la fecha de los servicios que fallaron.
 - Si ningún servicio responde y no hay caché, se muestra el error `No se pudo consultar el catálogo ArcGIS (N servicios sin respuesta y sin caché).`
 
 El botón **Recargar** fuerza una nueva consulta al catálogo. El catálogo en memoria tiene un TTL de 6 horas. La app nunca presenta una caché como catálogo en vivo.
@@ -178,7 +179,7 @@ El origen CTM12 `5000000, 2000000` corresponde a `4.0, -73.0`. También se acept
 
 - **Mover:** desplaza el mapa y permite consultar registros haciendo clic sobre ellos.
 - **Distancia:** clics para agregar vértices; calcula distancia geodésica por segmento sobre el elipsoide GRS80 (Vincenty inverso). `Ctrl+Z` deshace el último vértice; clic derecho o `Escape` finalizan el borrador; `Escape` sin borrador devuelve la herramienta a **Mover**.
-- **Área:** clics para agregar vértices del polígono; calcula perímetro y área. El perímetro es la suma de distancias geodésicas de las aristas. El área usa la aproximación de la esfera authálica GRS80 (latitud authálica).
+- **Área:** clics para agregar vértices del polígono; calcula perímetro y área. El perímetro es la suma de distancias geodésicas de las aristas. El área se calcula por exceso esférico exacto sobre la esfera authálica GRS80 (triangulación en abanico). La garantía de precisión aplica solo si la extensión es ≤ 1° en latitud y ≤ 1° en longitud sin cruzar el antimeridiano; fuera de ese dominio el valor se marca `(fuera de dominio, sin garantía)` y es una estimación. Si la geometría es inválida se muestra `Área inválida: <motivo>`.
 - **Punto**, **Línea**, **Polígono** y **Nota:** herramientas de dibujo. Para **Nota**, escriba el texto en **Mis datos > Texto de la nota** y haga clic en el mapa.
 - **Coords:** captura coordenadas haciendo clic en el mapa; cada punto se etiqueta con el formato activo.
 - **Ajuste (Snap):** botón en el mapa o atajo `S`. Configura modo (vértice, borde o ambos), tolerancia y capas de ajuste: capas ANM locales, capas SIGM en línea (zoom = 10 para `Cuadrícula`, `Celda` y capas en línea), mediciones, dibujos y coordenadas.
@@ -195,7 +196,7 @@ Las mediciones son aproximadas y **no sirven para efectos oficiales**. Las toler
 | CTM12 inverso | Krüger inverso + Newton | `<= 1e-8` grados en ida y vuelta | mismos vectores |
 | Distancia geodésica | Vincenty inverso GRS80 | `<= 0.02` m por segmento | `Geod(ellps='GRS80').inv` |
 | Perímetro | suma de distancias geodésicas | `<= 0.05` m | `Geod.inv` por arista |
-| Área local | esfera authálica GRS80 (latitud authálica) | error relativo `<= 1e-4` (0.01 %) para polígonos de hasta 1° | `Geod.polygon_area_perimeter` (elipsoidal) |
+| Área local | exceso esférico sobre esfera authálica GRS80 | error relativo `<= 1e-4` (0.01 %) solo dentro del dominio: extensión ≤ 1° en latitud y longitud, sin cruzar el antimeridiano; fuera del dominio es estimación sin garantía | `Geod.polygon_area_perimeter` (elipsoidal) |
 | Dominio CTM12 | extensión oficial EPSG:9377 | lat `[-4.23, 15.51]`, lng `[-84.77, -66.87]` | puntos fuera rechazados con error tipado |
 
 Valores de referencia verificados con PROJ 9.8.1:
@@ -205,14 +206,14 @@ Valores de referencia verificados con PROJ 9.8.1:
 - Perímetros: rectángulo `0.01° x 0.01°` (`4.0..4.01, -74.0..-73.99`) `4432.583` m; triángulo `(4.0,-74.0), (4.0,-73.99), (4.01,-74.0)` `3783.456` m; cuadrado de 1° `443111.098` m.
 - Áreas GRS80 (m², geodésica elipsoidal / authálica): rectángulo `0.01° x 0.01°` `1227981.484 / 1227981.481` (error relativo `-2.52e-9`); triángulo `613994.469 / 613990.741` (`-6.07e-6`); cuadrado de 1° `12272294888.735 / 12271987060.349` (`-2.51e-5`).
 
-La nota visible en **Mis datos** indica: «Mediciones sobre elipsoide GRS80. Áreas: aproximación authálica (error ≤ 0.01 % hasta 1°).»
+La nota visible en **Mis datos** indica: «Mediciones sobre elipsoide GRS80. Áreas: esfera authálica (error ≤ 0,01 % solo con extensión ≤ 1° en latitud y longitud, sin cruzar el antimeridiano); fuera de ese dominio son estimaciones sin garantía. Distancias: Vincenty inverso (Haversine en puntos casi antípodas).» Las filas de área fuera de dominio o inválidas se resaltan en color de advertencia.
 
 ## 7. Área ANM vs área de la geometría descargada
 
 Al abrir la ficha de un registro (por ejemplo, desde **Buscar** o haciendo clic en el mapa con **Mover**) se muestran dos valores distintos:
 
 - **Área reportada por ANM:** `Área reportada por ANM: <valor> ha`. Proviene del atributo `_sigm.area_ha`, normalizado desde `AREA_HA` de la fuente.
-- **Área calculada localmente:** `Área de geometría descargada (calculada localmente): <valor> ha`. Se calcula con la aproximación authálica GRS80 sobre la geometría GeoJSON descargada (resta huecos y suma multipolígonos).
+- **Área calculada localmente:** `Área de geometría descargada (calculada localmente): <valor> ha`. Se calcula con el área authálica GRS80 sobre la geometría GeoJSON descargada (resta huecos y suma multipolígonos).
 
 ### Umbral de alerta
 
@@ -330,9 +331,9 @@ Estructura típica bajo `SIGM_DATA_DIR`:
       <temporal>.tmp              (solo mientras se escribe)
 ```
 
-- `sigm.sqlite`: base SQLite con esquema v2: registros de capas (`features`), índice FTS5, índice espacial, proyectos, preferencias y tabla `layer_sync` con el estado por capa (disponibilidad, versión, archivo, conteos, último intento, última sincronización exitosa, último error).
-- `data\anm\layers\<capa>.<version>.geojson`: copia GeoJSON versionada de cada capa ANM. `version` es un hash FNV-1a de 64 bits del contenido en hexadecimal; el archivo es inmutable y solo se publica cuando la descarga y validación terminan.
-- `data\anm\staging\`: archivos temporales `.tmp` usados durante la descarga. Se escriben con `sync_all` y se renombran de forma atómica a `layers` antes de confirmar SQLite.
+- `sigm.sqlite`: base SQLite con esquema v2 (versión persistida con `PRAGMA user_version` y verificada con `PRAGMA integrity_check`): registros de capas (`features`), índice FTS5, índice espacial, proyectos, preferencias y tabla `layer_sync` con el estado por capa (disponibilidad, versión, archivo, conteos, último intento, última sincronización exitosa, último error y marca de resincronización `resync_reason`).
+- `data\anm\layers\<capa>.<version>.geojson`: copia GeoJSON versionada de cada capa ANM. `version` es el hash SHA-256 del contenido en hexadecimal (64 caracteres) para versiones nuevas; el archivo es inmutable y solo se publica cuando la descarga y validación terminan. Los archivos de 0.6.0 versionados con FNV-1a de 64 bits (16 caracteres hexadecimales) siguen siendo válidos al verificar y recuperar, sin migración destructiva.
+- `data\anm\staging\`: archivos temporales `.tmp` usados durante la descarga. Se escriben con `sync_all` y se renombran de forma atómica a `layers` antes de confirmar SQLite. Si el archivo de destino ya existe, se comparan los bytes completos (no solo el tamaño): si coinciden se reutiliza y si difieren se reemplaza por el contenido nuevo.
 - `arcgis-catalog.json`: caché de metadatos del catálogo ArcGIS con la fecha `saved_at`; se escribe primero como `arcgis-catalog.json.tmp` y luego se renombra de forma atómica. Si el archivo está corrupto se ignora.
 
 ### Recuperación al iniciar
@@ -340,6 +341,8 @@ Estructura típica bajo `SIGM_DATA_DIR`:
 Al arrancar, la app ejecuta la recuperación del almacén ANM:
 
 - Elimina los temporales huérfanos de `data\anm\staging`.
+- Verifica cada capa referenciada en `layer_sync`: nombre esperado `{capa}.{version_id}.geojson`, existencia, lectura, parseo GeoJSON, validación de geometrías y correspondencia de hash (SHA-256 o FNV-1a legado de 0.6.0).
+- Si detecta archivo faltante, corrupto, hash incorrecto o versión inconsistente, marca la capa para resincronización (`No disponible`), conserva filas, versión y archivo referenciado, y lo informa en `--self-check`. La marca se limpia cuando el archivo vuelve a ser válido.
 - Elimina archivos `.geojson` huérfanos en `data\anm\layers` que no estén referenciados por ningún estado de `layer_sync` (por ejemplo, tras un corte entre preparar un archivo y confirmar la base).
 - Conserva siempre la última versión válida referenciada.
 
@@ -349,7 +352,7 @@ La sincronización es transaccional: si falla la descarga, la validación o la p
 
 Si existen datos de la versión 0.5.0 (`data\anm\status.json` y `data\anm\<capa>.geojson`), la recuperación los migra automáticamente al formato versionado:
 
-- Para cada capa sin estado en `layer_sync` cuyo `<capa>.geojson` exista con más de 64 bytes y tenga registros en SQLite, calcula la versión, publica `data\anm\layers\<capa>.<version>.geojson` y crea su estado con la fecha de `synced_at` de `status.json`.
+- Para cada capa sin estado en `layer_sync` cuyo `<capa>.geojson` exista con más de 64 bytes y tenga registros en SQLite, calcula la versión SHA-256, publica `data\anm\layers\<capa>.<version>.geojson` y crea su estado con la fecha de `synced_at` de `status.json`.
 - Borra el GeoJSON legado migrado y, cuando todas las capas migraron, borra `status.json`.
 - La migración es idempotente: no se repite si el estado ya existe. La versión 0.6.0 ya no escribe `status.json`.
 
@@ -358,10 +361,10 @@ Si existen datos de la versión 0.5.0 (`data\anm\status.json` y `data\anm\<capa>
 - **Sin red o la ANM no responde:** las capas locales ya publicadas siguen disponibles con su último estado. Si una capa nunca se descargó verá `Sin datos locales`; si tenía una versión válida verá `Mostrando última versión válida (caché local, hace ...); el último intento falló`. Al volver la conexión, pulse **Sincronizar** o **Todo**. Los mensajes de error quedan en un toast, en la barra de estado y en el hover de la capa. Las teselas del mapa base y las capas de contexto en línea requieren red.
 - **Error de dominio CTM12:** si aparece `fuera del dominio CTM12 (lat -4.23..15.51, lng -84.77..-66.87)`, la coordenada está fuera de la extensión oficial de EPSG:9377. Use `lat, lng` decimal o E, N dentro del dominio. Si los valores no son números o no tienen magnitud suficiente, el mensaje será `formato inválido; usa lat, lng o E, N CTM12`. Pruebe con `4.60971, -74.08175` o `5000000, 2000000`.
 - **Área discrepante en la ficha:** verifique las dos líneas: `Área reportada por ANM` y `Área de geometría descargada (calculada localmente)`. La diferencia puede deberse a la simplificación del servicio (`maxAllowableOffset`); la app muestra el aviso y conserva el valor ANM sin reemplazarlo. No use el área calculada como valor oficial.
-- **Catálogo en caché:** si aparece `Catálogo en caché (guardado ...)`, ArcGIS no respondió y se muestran las capas guardadas en `arcgis-catalog.json`; no es un catálogo en vivo. Pulse **Recargar** cuando haya conexión. Si dice `Catálogo parcial: N servicios sin respuesta.`, algunas capas pueden faltar.
+- **Catálogo en caché o parcial:** si aparece `Catálogo en caché (última actualización completa ...)` o `Catálogo en caché parcial (guardado ...)`, ArcGIS no respondió y se muestran las capas guardadas en `arcgis-catalog.json`; no es un catálogo en vivo. Si dice `Catálogo parcial: N servicios sin respuesta.`, algunas capas pueden faltar; si además indica que se muestran datos en caché de otros servicios, esas capas provienen de la última caché válida. Pulse **Recargar** cuando haya conexión.
 - **Capa no disponible:** `No disponible · el último intento falló` indica que no hay versión previa válida. Revise el error en el hover, compruebe la conexión y reintente la sincronización. Si había una versión válida, el estado será el de última versión válida en caché local.
 - **Importar proyecto inválido:** los errores del importador indican el campo inválido (`JSON inválido: ...`, `falta center [lat, lng]`, `centro fuera de rango WGS84`, `falta zoom numérico`, `zoom fuera de rango (0..24)`, `styles inválido: ...`, entre otros). Corrija el JSON y vuelva a importar.
-- **Dónde está el reporte:** el reporte de diagnóstico automático es `<data_dir>\self-check.txt`, generado por `--self-check` (no requiere red ni GUI). Contiene `status=ok` o `status=error`, `version`, `data_dir`, `db`, `legal_notice`, `schema`, `recovery=ok staging=... orphans=... migrated=...`, `anm_client` y `arcgis_client`, y la app devuelve código de salida 0 si todo está bien o 1 si falla algo. Para ejecutarlo desde el código fuente o con el binario release:
+- **Dónde está el reporte:** el reporte de diagnóstico automático es `<data_dir>\self-check.txt`, generado por `--self-check` (no requiere red ni GUI). Contiene `status=ok` o `status=error`, `version`, `data_dir`, `db`, `legal_notice`, `schema`, `integrity=ok|error`, `recovery=ok staging=... orphans=... migrated=...` (con `affected=N` cuando aplica), `anm_client` y `arcgis_client`; si hay capas afectadas añade líneas `layer_recovery=<id> kind=... resync=... detail=...`. La app devuelve código de salida 0 si todo está bien (incluida la versión e integridad de SQLite) o 1 si falla algo. Para ejecutarlo desde el código fuente o con el binario release:
 
 ```powershell
 cargo run -p sigm-app -- --self-check
@@ -370,7 +373,7 @@ cargo run -p sigm-app -- --self-check
 Get-Content "$env:SIGM_DATA_DIR\self-check.txt"
 ```
 
-El informe consolidado de verificación técnica de la versión está en `docs/VERIFICACION-0.6.0.md`; el de instalador en `docs/INSTALADOR-VERIFICACION.md`; el de capturas en `docs/CAPTURAS.md`. En la app, **Ajustes > Datos locales** muestra carpeta, SQLite, número de registros, tamaño y esquema, y **Diagnóstico avanzado** muestra frame, FPS y tiempos de carga.
+El informe consolidado de verificación técnica de la base 0.6.0 está en `docs/VERIFICACION-0.6.0.md`; el de la estabilización 0.6.x en `docs/VERIFICACION-ESTABILIZACION-0.6.x.md` (cambios en `docs/NOTAS-ESTABILIZACION-0.6.x.md`); el de instalador en `docs/INSTALADOR-VERIFICACION.md`; el de capturas en `docs/CAPTURAS.md`. En la app, **Ajustes > Datos locales** muestra carpeta, SQLite, número de registros, tamaño y esquema, y **Diagnóstico avanzado** muestra frame, FPS y tiempos de carga.
 
 ## 13. Desarrollo y pruebas
 
