@@ -22,8 +22,38 @@ jobs:
       - name: Formato
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Pruebas
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: MSRV (rust-version declarada)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Leer rust-version de Cargo.toml
+        id: msrv
+        shell: pwsh
+        run: |
+          # La MSRV declarada por el workspace es rust-version = "1.95".
+          $match = Select-String -Path Cargo.toml -Pattern '^\s*rust-version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) {
+            throw 'Cargo.toml no declara rust-version'
+          }
+          $version = $match.Matches[0].Groups[1].Value
+          Write-Host "MSRV declarada: $version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+      - name: Comprobar compilacion con MSRV
+        run: |
+          rustc --version
+          cargo check --workspace --all-targets --all-features --locked
+      - name: Pruebas con MSRV
         run: cargo test --workspace --locked
 
   package:
@@ -40,15 +70,42 @@ jobs:
       - name: Construir instalador
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts/build_installer.ps1
-      - name: Probar instalador en Windows x64 limpio
+      - name: Validar instalacion y desinstalacion (sin GUI)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-install" -Mode InstallOnly
+      - name: Smoke GUI y desinstalacion (gate obligatorio)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-test" -Mode Full
+      - name: Verificar que fallo GUI simulado bloquea el gate
         shell: powershell
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-test"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "Smoke GUI no disponible en el runner; ejecutando prueba de instalador sin GUI"
-            powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-test" -SkipGui
-            if ($LASTEXITCODE -ne 0) { exit 1 }
+          powershell -ExecutionPolicy Bypass -File scripts/test_installer.ps1 -CleanRoot "$env:RUNNER_TEMP\sigm-installer-simfail" -Mode Full -SimulateGuiFailure
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            Write-Error "El fallo GUI simulado no bloqueo la prueba"
+            exit 1
           }
+          $resultado = Join-Path $env:RUNNER_TEMP 'sigm-installer-simfail\resultado.txt'
+          if (-not (Test-Path -LiteralPath $resultado)) {
+            Write-Error "No se genero resultado.txt en el fallo GUI simulado"
+            exit 1
+          }
+          $texto = Get-Content -Raw -LiteralPath $resultado
+          if ($texto -notmatch 'resultado=FAIL' -or $texto -notmatch 'fallo GUI simulado') {
+            Write-Error "El fallo GUI simulado no registro FAIL ni diagnostico"
+            exit 1
+          }
+          Write-Host "Fallo GUI simulado bloqueado correctamente (exit $code)"
+      - name: Publicar diagnostico del instalador en fallo
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SIGM-Desktop-installer-diagnostics
+          path: |
+            ${{ runner.temp }}/sigm-installer-install/**
+            ${{ runner.temp }}/sigm-installer-test/**
+            ${{ runner.temp }}/sigm-installer-simfail/**
+          if-no-files-found: warn
       - name: Subir artefacto
         uses: actions/upload-artifact@v4
         with:

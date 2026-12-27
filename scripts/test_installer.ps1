@@ -2,7 +2,10 @@
 param(
     [string]$Installer = 'dist\SIGM-Desktop-0.6.0-setup-x64.exe',
     [string]$CleanRoot = 'E:\Temp\opencode\sigm-installer-test',
-    [switch]$SkipGui
+    [ValidateSet('Full', 'InstallOnly')]
+    [string]$Mode = 'Full',
+    # Solo para verificar que un fallo de la GUI bloquea la prueba (gate). Nunca usar en la ejecucion normal.
+    [switch]$SimulateGuiFailure
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,7 +74,9 @@ $script:summaryLines = New-Object System.Collections.Generic.List[string]
 $oldData = $env:SIGM_DATA_DIR
 $oldProject = $env:SIGM_OPEN_PROJECT
 $script:guiProc = $null
+$script:guiHwnd = [IntPtr]::Zero
 $exitCode = 0
+$runGui = $Mode -eq 'Full'
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -84,7 +89,7 @@ function Write-Resultado {
     $lines.Add("fecha=" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'))
     $lines.Add("equipo=$env:COMPUTERNAME")
     $lines.Add("resultado=$Status")
-    $entorno = if ($env:GITHUB_ACTIONS -eq 'true') { "GitHub Actions windows-latest (VM Windows x64 limpia)" } elseif ($SkipGui) { "perfil limpio local (sin GUI)" } else { "perfil limpio local (no VM / no Windows Sandbox)" }
+    $entorno = if ($env:GITHUB_ACTIONS -eq 'true') { "GitHub Actions windows-latest (VM Windows x64 limpia)" } elseif (-not $runGui) { "perfil limpio local (solo instalacion/desinstalacion, sin GUI)" } else { "perfil limpio local (no VM / no Windows Sandbox)" }
     $lines.Add("entorno=$entorno")
     $lines.Add("installer=$Installer")
     $lines.Add("clean_root=$CleanRoot")
@@ -94,7 +99,29 @@ function Write-Resultado {
     [System.IO.File]::WriteAllLines($resultPath, $lines.ToArray(), (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function Save-WindowCapture {
+    param([IntPtr]$Handle, [string]$Path)
+    [void][SigmTestNative]::ShowWindow($Handle, 9)
+    [void][SigmTestNative]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 700
+    $rect = [SigmTestNative]::GetWindowRectArray($Handle)
+    $w = $rect[2] - $rect[0]
+    $h = $rect[3] - $rect[1]
+    Assert-True ($w -ge 400 -and $h -ge 300) "rect ventana invalido: ${w}x${h}"
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.CopyFromScreen($rect[0], $rect[1], 0, 0, (New-Object System.Drawing.Size($w, $h)))
+        $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $g.Dispose()
+        $bmp.Dispose()
+    }
+    return (Get-Item -LiteralPath $Path).Length
+}
+
 try {
+    Assert-True (-not ($SimulateGuiFailure -and -not $runGui)) "SimulateGuiFailure solo aplica a -Mode Full"
     Assert-True (Test-Path -LiteralPath $Installer) "no existe instalador: $Installer"
     Assert-True (Test-Path -LiteralPath $expectedExe) "no existe exe release: $expectedExe"
 
@@ -142,9 +169,9 @@ try {
     }
     $script:summaryLines.Add("self_check=$($report.Trim() -replace '`r?`n', ' | ')")
 
-    # 6. Smoke GUI
+    # 6. Smoke GUI (obligatorio en Mode Full; nunca se omite tras un fallo)
     $smokePath = ''; $smokeSize = 0
-    if (-not $SkipGui) {
+    if ($runGui) {
     $env:SIGM_DATA_DIR = $dataDir
     $script:guiProc = Start-Process -FilePath $installedExe -PassThru
     $deadline = (Get-Date).AddSeconds(15)
@@ -167,30 +194,21 @@ try {
         Start-Sleep -Milliseconds 200
     }
     Assert-True ($hwnd -ne [IntPtr]::Zero) "ventana principal no aparecio en 15 s"
+    $script:guiHwnd = $hwnd
     Start-Sleep -Seconds 3
     $script:guiProc.Refresh()
     Assert-True (-not $script:guiProc.HasExited) "proceso GUI no sigue vivo"
 
-    [void][SigmTestNative]::ShowWindow($hwnd, 9)
-    [void][SigmTestNative]::SetForegroundWindow($hwnd)
-    Start-Sleep -Milliseconds 700
-    $rect = [SigmTestNative]::GetWindowRectArray($hwnd)
-    $w = $rect[2] - $rect[0]
-    $h = $rect[3] - $rect[1]
-    Assert-True ($w -ge 400 -and $h -ge 300) "rect ventana invalido: ${w}x${h}"
     $smokePath = Join-Path $CleanRoot 'smoke.png'
-    $bmp = New-Object System.Drawing.Bitmap($w, $h)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    try {
-        $g.CopyFromScreen($rect[0], $rect[1], 0, 0, (New-Object System.Drawing.Size($w, $h)))
-        $bmp.Save($smokePath, [System.Drawing.Imaging.ImageFormat]::Png)
-    } finally {
-        $g.Dispose()
-        $bmp.Dispose()
-    }
-    $smokeSize = (Get-Item -LiteralPath $smokePath).Length
+    $smokeSize = Save-WindowCapture -Handle $hwnd -Path $smokePath
     Assert-True ($smokeSize -gt 5000) "smoke.png vacio o demasiado pequeno ($smokeSize bytes)"
-    $script:summaryLines.Add("smoke_png=$smokePath bytes=$smokeSize size=${w}x${h}")
+    $captureRect = [SigmTestNative]::GetWindowRectArray($hwnd)
+    $captureW = $captureRect[2] - $captureRect[0]
+    $captureH = $captureRect[3] - $captureRect[1]
+    $script:summaryLines.Add("smoke_png=$smokePath bytes=$smokeSize size=${captureW}x${captureH}")
+    if ($SimulateGuiFailure) {
+        throw 'fallo GUI simulado para verificar el gate'
+    }
 
     [void]$script:guiProc.CloseMainWindow()
     if (-not $script:guiProc.WaitForExit(5000)) {
@@ -199,8 +217,9 @@ try {
         }
     }
     $script:guiProc = $null
+    $script:guiHwnd = [IntPtr]::Zero
     } else {
-        $script:summaryLines.Add("gui_smoke=omitido (-SkipGui)")
+        $script:summaryLines.Add("gui_smoke=omitido (Mode InstallOnly)")
     }
 
     # 7. Desinstalacion silenciosa
@@ -224,18 +243,35 @@ try {
     Write-Host ("Instalador: {0}" -f $Installer)
     Write-Host ("SHA-256 instalador: {0}" -f $installerHash)
     Write-Host ("SHA-256 exe instalado: {0}" -f $installedHash)
-    if (-not $SkipGui) { Write-Host ("Smoke PNG: {0} ({1} bytes)" -f $smokePath, $smokeSize) }
+    if ($runGui) { Write-Host ("Smoke PNG: {0} ({1} bytes)" -f $smokePath, $smokeSize) }
     Write-Host ("Resultado: {0}" -f $resultPath)
     Write-Host 'PASS'
 } catch {
     $message = $_.Exception.Message
     Write-Host "FAIL: $message"
     $script:summaryLines.Add("error=$message")
+    if ($script:guiHwnd -ne [IntPtr]::Zero -and $script:guiProc -and -not $script:guiProc.HasExited) {
+        try {
+            $failurePath = Join-Path $CleanRoot 'smoke-failure.png'
+            $failureSize = Save-WindowCapture -Handle $script:guiHwnd -Path $failurePath
+            $script:summaryLines.Add("failure_png=$failurePath bytes=$failureSize")
+        } catch {
+            $script:summaryLines.Add("failure_png=no disponible ($($_.Exception.Message))")
+        }
+    }
     try { Write-Resultado -Status 'FAIL' } catch { Write-Host "No se pudo escribir resultado: $($_.Exception.Message)" }
     $exitCode = 1
 } finally {
     if ($script:guiProc -and -not $script:guiProc.HasExited) {
         try { Stop-Process -Id $script:guiProc.Id -Force -ErrorAction SilentlyContinue } catch { }
+    }
+    if ($SimulateGuiFailure -and (Test-Path -LiteralPath $installDir)) {
+        $uninsSim = Join-Path $installDir 'unins000.exe'
+        if (Test-Path -LiteralPath $uninsSim) {
+            try {
+                Start-Process -FilePath $uninsSim -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null
+            } catch { }
+        }
     }
     if ($null -ne $oldData) { $env:SIGM_DATA_DIR = $oldData } else { Remove-Item Env:SIGM_DATA_DIR -ErrorAction SilentlyContinue }
     if ($null -ne $oldProject) { $env:SIGM_OPEN_PROJECT = $oldProject } else { Remove-Item Env:SIGM_OPEN_PROJECT -ErrorAction SilentlyContinue }
