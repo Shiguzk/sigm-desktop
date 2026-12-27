@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -220,25 +221,114 @@ pub enum CatalogSource {
     Cache,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogState {
+    /// Todos los servicios respondieron en la consulta en vivo.
+    LiveComplete,
+    /// Al menos un servicio falló; puede incluir respaldo de caché por servicio.
+    LivePartial,
+    /// Ningún servicio respondió y no hay caché utilizable.
+    Failed,
+    /// Ningún servicio respondió y la caché cubre todos los servicios.
+    CacheComplete,
+    /// Ningún servicio respondió y la caché solo cubre parte de los servicios.
+    CachePartial,
+}
+
+impl CatalogState {
+    pub fn is_cache(self) -> bool {
+        matches!(self, Self::CacheComplete | Self::CachePartial)
+    }
+
+    pub fn is_partial(self) -> bool {
+        matches!(self, Self::LivePartial | Self::CachePartial)
+    }
+
+    pub fn is_failed(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceOrigin {
+    Live,
+    Cache,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceCatalogStatus {
+    pub service_id: String,
+    pub origin: ServiceOrigin,
+    pub updated_at: Option<String>,
+    pub layer_count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogOutcome {
     pub layers: Vec<ArcgisLayerMeta>,
     pub source: CatalogSource,
+    pub state: CatalogState,
     pub saved_at: Option<String>,
     pub failed_services: usize,
+    pub cached_services: usize,
     pub complete: bool,
+    pub last_complete_at: Option<String>,
+    pub services: Vec<ServiceCatalogStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ServiceCacheEntry {
+    saved_at: String,
+    layers: Vec<ArcgisLayerMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CatalogFile {
     saved_at: String,
     layers: Vec<ArcgisLayerMeta>,
+    #[serde(default)]
+    services: BTreeMap<String, ServiceCacheEntry>,
+    #[serde(default)]
+    last_complete_at: Option<String>,
+}
+
+impl CatalogFile {
+    fn normalized(mut self) -> Self {
+        if self.services.is_empty() && !self.layers.is_empty() {
+            let mut grouped: BTreeMap<String, Vec<ArcgisLayerMeta>> = BTreeMap::new();
+            for layer in &self.layers {
+                grouped
+                    .entry(layer.service_id.clone())
+                    .or_default()
+                    .push(layer.clone());
+            }
+            for (service_id, layers) in grouped {
+                let saved_at = layers
+                    .iter()
+                    .map(|layer| layer.synced_at.as_str())
+                    .filter(|value| !value.is_empty())
+                    .max()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.saved_at.clone());
+                self.services
+                    .insert(service_id, ServiceCacheEntry { saved_at, layers });
+            }
+        }
+        for entry in self.services.values_mut() {
+            let mut seen = BTreeSet::new();
+            entry.layers.retain(|layer| seen.insert(layer.layer_id));
+        }
+        self
+    }
 }
 
 pub struct ArcgisClient {
     http: reqwest::blocking::Client,
     cache_path: PathBuf,
-    cache: Mutex<Option<(Instant, Vec<ArcgisLayerMeta>)>>,
+    cache: Mutex<Option<(Instant, CatalogOutcome)>>,
     services: Vec<ServiceDef>,
 }
 
@@ -304,22 +394,13 @@ impl ArcgisClient {
     pub fn fetch_catalog_with_status(&self, force: bool) -> CatalogOutcome {
         if !force
             && let Ok(guard) = self.cache.lock()
-            && let Some((at, data)) = guard.as_ref()
+            && let Some((at, cached)) = guard.as_ref()
             && at.elapsed() < CATALOG_TTL
         {
-            return CatalogOutcome {
-                layers: data.clone(),
-                source: CatalogSource::Live,
-                saved_at: Some(now_iso()),
-                failed_services: 0,
-                complete: true,
-            };
+            return memory_cache_outcome(cached);
         }
 
         let synced_at = now_iso();
-        let mut results = Vec::new();
-        let mut failed = 0usize;
-
         let outcomes: Vec<Result<Vec<ArcgisLayerMeta>, ArcgisError>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = self
@@ -337,61 +418,212 @@ impl ArcgisClient {
                     .collect()
             });
 
-        for outcome in outcomes {
+        let existing_cache = self.read_cache();
+        let mut services_cache = existing_cache
+            .as_ref()
+            .map(|file| file.services.clone())
+            .unwrap_or_default();
+        let mut last_complete_at = existing_cache
+            .as_ref()
+            .and_then(|file| file.last_complete_at.clone());
+
+        let mut statuses = Vec::with_capacity(self.services.len());
+        let mut live_ok = 0usize;
+        let mut failed = 0usize;
+        let mut cached_services = 0usize;
+
+        for (service, outcome) in self.services.iter().zip(outcomes) {
             match outcome {
-                Ok(mut layers) => results.append(&mut layers),
-                Err(_) => failed += 1,
+                Ok(layers) => {
+                    live_ok += 1;
+                    let layers = self.order_and_dedup_layers(layers);
+                    let layer_count = layers.len();
+                    services_cache.insert(
+                        service.id.clone(),
+                        ServiceCacheEntry {
+                            saved_at: synced_at.clone(),
+                            layers,
+                        },
+                    );
+                    statuses.push(ServiceCatalogStatus {
+                        service_id: service.id.clone(),
+                        origin: ServiceOrigin::Live,
+                        updated_at: Some(synced_at.clone()),
+                        layer_count,
+                    });
+                }
+                Err(_) => {
+                    failed += 1;
+                    if let Some(entry) = services_cache.get(&service.id) {
+                        cached_services += 1;
+                        statuses.push(ServiceCatalogStatus {
+                            service_id: service.id.clone(),
+                            origin: ServiceOrigin::Cache,
+                            updated_at: Some(entry.saved_at.clone()),
+                            layer_count: entry.layers.len(),
+                        });
+                    } else {
+                        statuses.push(ServiceCatalogStatus {
+                            service_id: service.id.clone(),
+                            origin: ServiceOrigin::Unavailable,
+                            updated_at: None,
+                            layer_count: 0,
+                        });
+                    }
+                }
             }
         }
 
-        if results.is_empty() && failed > 0 {
-            if let Some(cache) = self.read_cache()
-                && !cache.layers.is_empty()
-            {
+        let total = self.services.len();
+        if live_ok == total && failed == 0 {
+            last_complete_at = Some(synced_at.clone());
+            let layers = self.cached_layers(&services_cache);
+            let _ = self.write_catalog(
+                &services_cache,
+                layers.clone(),
+                &synced_at,
+                last_complete_at.as_deref(),
+            );
+            let outcome = CatalogOutcome {
+                layers,
+                source: CatalogSource::Live,
+                state: CatalogState::LiveComplete,
+                saved_at: Some(synced_at.clone()),
+                failed_services: 0,
+                cached_services: 0,
+                complete: true,
+                last_complete_at,
+                services: statuses,
+            };
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = Some((Instant::now(), outcome.clone()));
+            }
+            return outcome;
+        }
+
+        if live_ok > 0 {
+            let layers = self.cached_layers(&services_cache);
+            let file_saved_at = existing_cache
+                .as_ref()
+                .map(|file| file.saved_at.clone())
+                .unwrap_or_else(|| synced_at.clone());
+            let _ = self.write_catalog(
+                &services_cache,
+                layers.clone(),
+                &file_saved_at,
+                last_complete_at.as_deref(),
+            );
+            let outcome = CatalogOutcome {
+                layers,
+                source: CatalogSource::Live,
+                state: CatalogState::LivePartial,
+                saved_at: Some(synced_at),
+                failed_services: failed,
+                cached_services,
+                complete: false,
+                last_complete_at,
+                services: statuses,
+            };
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = Some((Instant::now(), outcome.clone()));
+            }
+            return outcome;
+        }
+
+        if let Some(cache) = existing_cache {
+            let layers = self.cached_layers(&cache.services);
+            if !layers.is_empty() {
+                let covered = self
+                    .services
+                    .iter()
+                    .filter(|service| cache.services.contains_key(&service.id))
+                    .count();
+                let state = if covered == total {
+                    CatalogState::CacheComplete
+                } else {
+                    CatalogState::CachePartial
+                };
+                let mut cache_statuses = Vec::with_capacity(total);
+                let mut cached = 0usize;
+                for service in &self.services {
+                    if let Some(entry) = cache.services.get(&service.id) {
+                        cached += 1;
+                        cache_statuses.push(ServiceCatalogStatus {
+                            service_id: service.id.clone(),
+                            origin: ServiceOrigin::Cache,
+                            updated_at: Some(entry.saved_at.clone()),
+                            layer_count: entry.layers.len(),
+                        });
+                    } else {
+                        cache_statuses.push(ServiceCatalogStatus {
+                            service_id: service.id.clone(),
+                            origin: ServiceOrigin::Unavailable,
+                            updated_at: None,
+                            layer_count: 0,
+                        });
+                    }
+                }
                 return CatalogOutcome {
-                    layers: cache.layers,
+                    layers,
                     source: CatalogSource::Cache,
+                    state,
                     saved_at: Some(cache.saved_at),
                     failed_services: failed,
+                    cached_services: cached,
                     complete: false,
+                    last_complete_at: cache.last_complete_at,
+                    services: cache_statuses,
                 };
             }
-            return CatalogOutcome {
-                layers: Vec::new(),
-                source: CatalogSource::Live,
-                saved_at: None,
-                failed_services: failed,
-                complete: false,
-            };
         }
 
-        results.sort_by(|a, b| {
-            let order_a = self.service_order(&a.service_id);
-            let order_b = self.service_order(&b.service_id);
-            order_a.cmp(&order_b).then(a.layer_id.cmp(&b.layer_id))
-        });
-
-        if !results.is_empty() {
-            if let Ok(mut guard) = self.cache.lock() {
-                *guard = Some((Instant::now(), results.clone()));
-            }
-            let saved_at = self.write_cache(&results).unwrap_or_else(now_iso);
-            return CatalogOutcome {
-                layers: results,
-                source: CatalogSource::Live,
-                saved_at: Some(saved_at),
-                failed_services: failed,
-                complete: failed == 0,
-            };
+        let mut failed_statuses = Vec::with_capacity(total);
+        for service in &self.services {
+            failed_statuses.push(ServiceCatalogStatus {
+                service_id: service.id.clone(),
+                origin: ServiceOrigin::Unavailable,
+                updated_at: None,
+                layer_count: 0,
+            });
         }
-
         CatalogOutcome {
             layers: Vec::new(),
             source: CatalogSource::Live,
+            state: CatalogState::Failed,
             saved_at: None,
             failed_services: failed,
-            complete: failed == 0,
+            cached_services: 0,
+            complete: false,
+            last_complete_at,
+            services: failed_statuses,
         }
+    }
+
+    fn order_and_dedup_layers(&self, mut layers: Vec<ArcgisLayerMeta>) -> Vec<ArcgisLayerMeta> {
+        layers.sort_by(|a, b| {
+            let order_a = self.service_order(&a.service_id);
+            let order_b = self.service_order(&b.service_id);
+            order_a
+                .cmp(&order_b)
+                .then(a.layer_id.cmp(&b.layer_id))
+                .then(a.name.cmp(&b.name))
+        });
+        let mut seen = BTreeSet::new();
+        layers.retain(|layer| seen.insert((layer.service_id.clone(), layer.layer_id)));
+        layers
+    }
+
+    fn cached_layers(
+        &self,
+        services: &BTreeMap<String, ServiceCacheEntry>,
+    ) -> Vec<ArcgisLayerMeta> {
+        let mut layers = Vec::new();
+        for service in &self.services {
+            if let Some(entry) = services.get(&service.id) {
+                layers.extend(entry.layers.iter().cloned());
+            }
+        }
+        self.order_and_dedup_layers(layers)
     }
 
     fn service_order(&self, id: &str) -> u8 {
@@ -566,10 +798,17 @@ impl ArcgisClient {
 
     fn read_cache(&self) -> Option<CatalogFile> {
         let text = std::fs::read_to_string(&self.cache_path).ok()?;
-        serde_json::from_str::<CatalogFile>(&text).ok()
+        let file = serde_json::from_str::<CatalogFile>(&text).ok()?;
+        Some(file.normalized())
     }
 
-    fn write_cache(&self, layers: &[ArcgisLayerMeta]) -> Option<String> {
+    fn write_catalog(
+        &self,
+        services: &BTreeMap<String, ServiceCacheEntry>,
+        layers: Vec<ArcgisLayerMeta>,
+        saved_at: &str,
+        last_complete_at: Option<&str>,
+    ) -> Option<String> {
         let parent = self.cache_path.parent()?;
         if std::fs::create_dir_all(parent).is_err() {
             return None;
@@ -578,10 +817,11 @@ impl ArcgisClient {
         let mut tmp_name = file_name;
         tmp_name.push(".tmp");
         let tmp_path = parent.join(tmp_name);
-        let saved_at = now_iso();
         let file = CatalogFile {
-            saved_at: saved_at.clone(),
-            layers: layers.to_vec(),
+            saved_at: saved_at.to_string(),
+            layers,
+            services: services.clone(),
+            last_complete_at: last_complete_at.map(str::to_string),
         };
         let Ok(text) = serde_json::to_string(&file) else {
             return None;
@@ -594,8 +834,25 @@ impl ArcgisClient {
             let _ = std::fs::remove_file(&tmp_path);
             return None;
         }
-        Some(saved_at)
+        Some(saved_at.to_string())
     }
+}
+
+fn memory_cache_outcome(cached: &CatalogOutcome) -> CatalogOutcome {
+    let mut outcome = cached.clone();
+    outcome.source = CatalogSource::Cache;
+    outcome.state = match cached.state {
+        CatalogState::LiveComplete | CatalogState::CacheComplete => CatalogState::CacheComplete,
+        CatalogState::LivePartial | CatalogState::CachePartial => CatalogState::CachePartial,
+        CatalogState::Failed => CatalogState::Failed,
+    };
+    outcome.complete = false;
+    for status in &mut outcome.services {
+        if status.origin == ServiceOrigin::Live {
+            status.origin = ServiceOrigin::Cache;
+        }
+    }
+    outcome
 }
 
 fn geometry_from_raw(raw: Option<&str>) -> Option<ArcgisGeometry> {
@@ -734,8 +991,9 @@ pub fn fetch_image(url: &str, timeout: Duration) -> Result<Vec<u8>, ArcgisError>
 }
 
 fn export_url(service_url: &str, params: &[(&str, String)]) -> String {
-    let mut url = reqwest::Url::parse(&format!("{service_url}/export"))
-        .expect("service url must be absolute");
+    let Ok(mut url) = reqwest::Url::parse(&format!("{service_url}/export")) else {
+        return format!("{service_url}/export");
+    };
     {
         let mut query = url.query_pairs_mut();
         for (key, value) in params {
@@ -925,8 +1183,9 @@ pub fn build_identify_url(service_url: &str, params: &IdentifyParams) -> String 
         "y": params.lat,
         "spatialReference": {"wkid": 4326},
     });
-    let mut url = reqwest::Url::parse(&format!("{service_url}/identify"))
-        .expect("service url must be absolute");
+    let Ok(mut url) = reqwest::Url::parse(&format!("{service_url}/identify")) else {
+        return format!("{service_url}/identify");
+    };
     {
         let mut query = url.query_pairs_mut();
         query.append_pair("geometry", &geometry.to_string());
@@ -1202,14 +1461,30 @@ mod tests {
             copyright: String::new(),
             synced_at: "2026-12-26T10:00:00Z".into(),
         }];
-        let saved = client.write_cache(&layers);
-        assert!(saved.is_some());
+        let mut services = BTreeMap::new();
+        services.insert(
+            "General_Base".to_string(),
+            ServiceCacheEntry {
+                saved_at: "2026-12-26T10:00:00Z".into(),
+                layers: layers.clone(),
+            },
+        );
+        let saved = client.write_catalog(
+            &services,
+            layers.clone(),
+            "2026-12-26T10:00:00Z",
+            Some("2026-12-26T10:00:00Z"),
+        );
+        assert_eq!(saved.as_deref(), Some("2026-12-26T10:00:00Z"));
         assert!(dir.join("arcgis-catalog.json").exists());
         assert!(!dir.join("arcgis-catalog.json.tmp").exists());
         let cached = client.read_cache().expect("cache");
         assert_eq!(cached.layers.len(), 1);
-        assert_eq!(cached.saved_at, cached.saved_at);
-        assert!(!cached.saved_at.is_empty());
+        assert_eq!(cached.saved_at, "2026-12-26T10:00:00Z");
+        assert_eq!(
+            cached.services["General_Base"].saved_at,
+            "2026-12-26T10:00:00Z"
+        );
         std::fs::write(dir.join("arcgis-catalog.json"), "roto").expect("corrupt");
         assert!(client.read_cache().is_none());
         let _ = std::fs::remove_dir_all(&dir);

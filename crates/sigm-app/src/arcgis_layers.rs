@@ -7,7 +7,8 @@ use eframe::egui;
 use sigm_core::geodesy::{from_mercator, mercator_view_bbox, resolution_at_zoom};
 use sigm_map::Viewport;
 use sigm_sources::arcgis::{
-    ArcgisClient, ArcgisLayerMeta, CatalogOutcome, CatalogSource, build_dynamic_export_url,
+    ArcgisClient, ArcgisLayerMeta, CatalogOutcome, CatalogSource, CatalogState,
+    ServiceCatalogStatus, ServiceOrigin, build_dynamic_export_url,
 };
 use walkers::{Projector, lon_lat};
 
@@ -36,9 +37,13 @@ pub struct ArcgisState {
     pub opacity: f32,
     pub service_opacity: BTreeMap<String, f32>,
     pub catalog_source: CatalogSource,
+    pub catalog_state: CatalogState,
     pub catalog_saved_at: Option<String>,
     pub catalog_complete: bool,
     pub catalog_failed_services: usize,
+    pub catalog_cached_services: usize,
+    pub catalog_last_complete_at: Option<String>,
+    pub catalog_services: Vec<ServiceCatalogStatus>,
     catalog_rx: Option<Receiver<Result<CatalogOutcome, String>>>,
     image_rx: Option<Receiver<ImageJob>>,
     pending: usize,
@@ -61,9 +66,13 @@ impl ArcgisState {
             opacity: 0.85,
             service_opacity: BTreeMap::new(),
             catalog_source: CatalogSource::Live,
+            catalog_state: CatalogState::Failed,
             catalog_saved_at: None,
-            catalog_complete: true,
+            catalog_complete: false,
             catalog_failed_services: 0,
+            catalog_cached_services: 0,
+            catalog_last_complete_at: None,
+            catalog_services: Vec::new(),
             catalog_rx: None,
             image_rx: None,
             pending: 0,
@@ -101,40 +110,7 @@ impl ArcgisState {
         if let Some(result) = catalog_done {
             self.catalog_rx = None;
             self.loading_catalog = false;
-            match result {
-                Ok(outcome) => {
-                    if outcome.layers.is_empty()
-                        && outcome.failed_services > 0
-                        && outcome.source == CatalogSource::Live
-                    {
-                        self.error = Some(format!(
-                            "No se pudo consultar el catálogo ArcGIS ({} servicios sin respuesta y sin caché).",
-                            outcome.failed_services
-                        ));
-                    } else {
-                        self.error = None;
-                    }
-                    self.catalog_source = outcome.source;
-                    self.catalog_saved_at = outcome.saved_at.clone();
-                    self.catalog_complete = outcome.complete;
-                    self.catalog_failed_services = outcome.failed_services;
-                    if outcome.source == CatalogSource::Cache {
-                        self.error = None;
-                    }
-                    if !self.seeded {
-                        for meta in &outcome.layers {
-                            if meta.visible {
-                                self.visible
-                                    .insert((meta.service_id.clone(), meta.layer_id));
-                            }
-                        }
-                        self.seeded = true;
-                        self.invalidate();
-                    }
-                    self.catalog = outcome.layers;
-                }
-                Err(error) => self.error = Some(error),
-            }
+            self.apply_catalog_result(result);
         }
 
         let mut jobs = Vec::new();
@@ -165,6 +141,75 @@ impl ArcgisState {
         if self.pending == 0 && self.loading_images {
             self.loading_images = false;
             ctx.request_repaint();
+        }
+    }
+
+    fn apply_catalog_result(&mut self, result: Result<CatalogOutcome, String>) {
+        match result {
+            Ok(outcome) => {
+                self.catalog_state = outcome.state;
+                self.catalog_source = outcome.source;
+                self.catalog_saved_at = outcome.saved_at.clone();
+                self.catalog_complete = outcome.complete;
+                self.catalog_failed_services = outcome.failed_services;
+                self.catalog_cached_services = outcome.cached_services;
+                self.catalog_last_complete_at = outcome.last_complete_at;
+                self.catalog_services = outcome.services;
+                if outcome.state == CatalogState::Failed {
+                    self.error = Some(format!(
+                        "No se pudo consultar el catálogo ArcGIS ({} servicios sin respuesta y sin caché).",
+                        outcome.failed_services
+                    ));
+                } else {
+                    self.error = None;
+                }
+                if !self.seeded && !outcome.layers.is_empty() {
+                    for meta in &outcome.layers {
+                        if meta.visible {
+                            self.visible
+                                .insert((meta.service_id.clone(), meta.layer_id));
+                        }
+                    }
+                    self.seeded = true;
+                    self.invalidate();
+                }
+                self.catalog = outcome.layers;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    pub fn catalog_warning(&self) -> Option<String> {
+        let saved_at = self.catalog_saved_at.as_deref().unwrap_or("—");
+        match self.catalog_state {
+            CatalogState::LiveComplete => None,
+            CatalogState::LivePartial => {
+                let mut message = format!(
+                    "Catálogo parcial: {} servicios sin respuesta.",
+                    self.catalog_failed_services
+                );
+                if self.catalog_cached_services > 0 {
+                    message.push_str(&format!(
+                        " Se muestran datos en caché de {} servicios.",
+                        self.catalog_cached_services
+                    ));
+                }
+                Some(message)
+            }
+            CatalogState::CacheComplete => Some(format!(
+                "Catálogo en caché (última actualización completa {saved_at}). No se pudo contactar ArcGIS; los datos mostrados pueden estar desactualizados."
+            )),
+            CatalogState::CachePartial => {
+                let missing = self
+                    .catalog_services
+                    .iter()
+                    .filter(|status| status.origin == ServiceOrigin::Unavailable)
+                    .count();
+                Some(format!(
+                    "Catálogo en caché parcial (guardado {saved_at}). No se pudo contactar ArcGIS; faltan {missing} servicios y los datos pueden estar desactualizados."
+                ))
+            }
+            CatalogState::Failed => None,
         }
     }
 
@@ -354,6 +399,152 @@ mod tests {
             copyright: String::new(),
             synced_at: String::new(),
         }
+    }
+
+    fn catalog_outcome(
+        state: CatalogState,
+        source: CatalogSource,
+        saved_at: Option<&str>,
+    ) -> CatalogOutcome {
+        CatalogOutcome {
+            layers: vec![meta(0.0, 0.0)],
+            source,
+            state,
+            saved_at: saved_at.map(str::to_string),
+            failed_services: 0,
+            cached_services: 0,
+            complete: state == CatalogState::LiveComplete,
+            last_complete_at: if state == CatalogState::LiveComplete {
+                saved_at.map(str::to_string)
+            } else {
+                None
+            },
+            services: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn catalog_warning_distinguishes_live_partial_cached_and_failed() {
+        let mut state = ArcgisState::new(PathBuf::from("."));
+
+        state.apply_catalog_result(Ok(catalog_outcome(
+            CatalogState::LiveComplete,
+            CatalogSource::Live,
+            Some("2026-01-01T00:00:00Z"),
+        )));
+        assert_eq!(state.catalog_state, CatalogState::LiveComplete);
+        assert!(state.catalog_complete);
+        assert!(state.catalog_warning().is_none());
+        assert!(state.error.is_none());
+
+        let mut partial = catalog_outcome(
+            CatalogState::LivePartial,
+            CatalogSource::Live,
+            Some("2026-01-02T00:00:00Z"),
+        );
+        partial.failed_services = 1;
+        partial.cached_services = 1;
+        state.apply_catalog_result(Ok(partial));
+        assert_eq!(state.catalog_state, CatalogState::LivePartial);
+        assert!(!state.catalog_complete);
+        assert_eq!(state.catalog_failed_services, 1);
+        assert_eq!(state.catalog_cached_services, 1);
+        let warning = state.catalog_warning().expect("advertencia parcial");
+        assert!(warning.contains("parcial"), "{warning}");
+        assert!(warning.contains("caché"), "{warning}");
+
+        let mut cache = catalog_outcome(
+            CatalogState::CacheComplete,
+            CatalogSource::Cache,
+            Some("2025-12-01T00:00:00Z"),
+        );
+        cache.complete = false;
+        cache.failed_services = 4;
+        cache.cached_services = 4;
+        cache.services = vec![ServiceCatalogStatus {
+            service_id: "General_Base".into(),
+            origin: ServiceOrigin::Cache,
+            updated_at: Some("2025-12-01T00:00:00Z".into()),
+            layer_count: 1,
+        }];
+        state.apply_catalog_result(Ok(cache));
+        assert_eq!(state.catalog_state, CatalogState::CacheComplete);
+        assert_eq!(state.catalog_source, CatalogSource::Cache);
+        assert!(!state.catalog_complete);
+        assert_eq!(
+            state.catalog_saved_at.as_deref(),
+            Some("2025-12-01T00:00:00Z")
+        );
+        let warning = state.catalog_warning().expect("advertencia caché");
+        assert!(warning.contains("caché"), "{warning}");
+        assert!(warning.contains("desactualizados"), "{warning}");
+        assert!(state.error.is_none());
+
+        let mut partial_cache = catalog_outcome(
+            CatalogState::CachePartial,
+            CatalogSource::Cache,
+            Some("2025-12-01T00:00:00Z"),
+        );
+        partial_cache.complete = false;
+        partial_cache.failed_services = 4;
+        partial_cache.cached_services = 2;
+        partial_cache.services = vec![
+            ServiceCatalogStatus {
+                service_id: "General_Base".into(),
+                origin: ServiceOrigin::Cache,
+                updated_at: Some("2025-12-01T00:00:00Z".into()),
+                layer_count: 1,
+            },
+            ServiceCatalogStatus {
+                service_id: "Celda".into(),
+                origin: ServiceOrigin::Unavailable,
+                updated_at: None,
+                layer_count: 0,
+            },
+        ];
+        state.apply_catalog_result(Ok(partial_cache));
+        let warning = state.catalog_warning().expect("advertencia caché parcial");
+        assert!(warning.contains("caché parcial"), "{warning}");
+        assert!(warning.contains("faltan 1 servicios"), "{warning}");
+
+        let mut failed = catalog_outcome(CatalogState::Failed, CatalogSource::Live, None);
+        failed.layers.clear();
+        failed.failed_services = 4;
+        state.apply_catalog_result(Ok(failed));
+        assert_eq!(state.catalog_state, CatalogState::Failed);
+        assert!(state.catalog_warning().is_none());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("sin caché")),
+            "{:?}",
+            state.error
+        );
+    }
+
+    #[test]
+    fn cached_catalog_keeps_original_date_and_is_not_complete() {
+        let mut state = ArcgisState::new(PathBuf::from("."));
+        let mut cached = catalog_outcome(
+            CatalogState::CacheComplete,
+            CatalogSource::Cache,
+            Some("2025-12-01T00:00:00Z"),
+        );
+        cached.complete = false;
+        cached.last_complete_at = Some("2025-12-01T00:00:00Z".into());
+        state.apply_catalog_result(Ok(cached));
+        assert_eq!(state.catalog_state, CatalogState::CacheComplete);
+        assert!(!state.catalog_complete);
+        assert_eq!(
+            state.catalog_saved_at.as_deref(),
+            Some("2025-12-01T00:00:00Z")
+        );
+        assert_eq!(
+            state.catalog_last_complete_at.as_deref(),
+            Some("2025-12-01T00:00:00Z")
+        );
+        assert!(state.catalog_warning().is_some());
     }
 
     #[test]

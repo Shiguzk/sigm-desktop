@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sigm_sources::anm::{AnmClient, AnmError, layer_def};
-use sigm_sources::arcgis::{ArcgisClient, CatalogSource};
+use sigm_sources::arcgis::{ArcgisClient, CatalogSource, CatalogState, ServiceOrigin};
 use support::{MockServer, Reply};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -35,6 +35,32 @@ fn arcgis_service_json() -> String {
         "layers": [{
             "id": 1,
             "name": "Capa de prueba",
+            "geometryType": "esriGeometryPolygon",
+            "defaultVisibility": true
+        }]
+    })
+    .to_string()
+}
+
+fn service_in_request(line: &str) -> &'static str {
+    if line.contains("/General_Base/") {
+        "General_Base"
+    } else if line.contains("/Exclusive_Restriction/") {
+        "Exclusive_Restriction"
+    } else if line.contains("/Cuadricula/") {
+        "Cuadricula"
+    } else if line.contains("/Celda/") {
+        "Celda"
+    } else {
+        "unknown"
+    }
+}
+
+fn arcgis_named_service_json(prefix: &str, service: &str, layer_id: i64) -> String {
+    json!({
+        "layers": [{
+            "id": layer_id,
+            "name": format!("{prefix} {service}"),
             "geometryType": "esriGeometryPolygon",
             "defaultVisibility": true
         }]
@@ -139,6 +165,8 @@ fn arcgis_unexpected_schema_is_error() {
     assert_eq!(outcome.failed_services, 4);
     assert!(!outcome.complete);
     assert_eq!(outcome.source, CatalogSource::Live);
+    assert_eq!(outcome.state, CatalogState::Failed);
+    assert_eq!(outcome.cached_services, 0);
 
     let server_missing = MockServer::start(|_line: &str| Reply::ok(r#"{"foo":1}"#));
     let dir2 = temp_dir("arcgis-schema-missing");
@@ -149,6 +177,7 @@ fn arcgis_unexpected_schema_is_error() {
     assert!(outcome2.layers.is_empty());
     assert_eq!(outcome2.failed_services, 4);
     assert!(!outcome2.complete);
+    assert_eq!(outcome2.state, CatalogState::Failed);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
 }
@@ -163,7 +192,10 @@ fn arcgis_correct_response_caches_catalog() {
     assert_eq!(outcome.layers.len(), 4);
     assert!(outcome.complete);
     assert_eq!(outcome.source, CatalogSource::Live);
+    assert_eq!(outcome.state, CatalogState::LiveComplete);
+    assert_eq!(outcome.cached_services, 0);
     assert!(outcome.saved_at.is_some());
+    assert_eq!(outcome.last_complete_at, outcome.saved_at);
     assert!(dir.join("arcgis-catalog.json").exists());
     assert!(!dir.join("arcgis-catalog.json.tmp").exists());
     assert!(
@@ -185,6 +217,8 @@ fn arcgis_http_500_without_cache() {
     assert!(outcome.layers.is_empty());
     assert_eq!(outcome.failed_services, 4);
     assert!(!outcome.complete);
+    assert_eq!(outcome.state, CatalogState::Failed);
+    assert_eq!(outcome.cached_services, 0);
     assert!(outcome.saved_at.is_none());
     assert!(!dir.join("arcgis-catalog.json").exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -206,15 +240,32 @@ fn arcgis_cache_fallback_when_services_down() {
         .expect("cliente");
     let initial = first.fetch_catalog_with_status(true);
     assert_eq!(initial.source, CatalogSource::Live);
+    assert_eq!(initial.state, CatalogState::LiveComplete);
     down.store(true, Ordering::Relaxed);
     let second = ArcgisClient::with_config(&dir, Some(&server.url()), Duration::from_secs(1))
         .expect("cliente");
     let outcome = second.fetch_catalog_with_status(true);
     assert_eq!(outcome.source, CatalogSource::Cache);
+    assert_eq!(outcome.state, CatalogState::CacheComplete);
     assert_eq!(outcome.layers.len(), 4);
-    assert!(outcome.saved_at.is_some());
+    assert_eq!(outcome.saved_at, initial.saved_at);
+    assert_eq!(outcome.last_complete_at, initial.last_complete_at);
     assert_eq!(outcome.failed_services, 4);
+    assert_eq!(outcome.cached_services, 4);
     assert!(!outcome.complete);
+    assert!(
+        outcome
+            .layers
+            .iter()
+            .zip(&initial.layers)
+            .all(|(cached, original)| cached.synced_at == original.synced_at)
+    );
+    assert!(
+        outcome
+            .services
+            .iter()
+            .all(|status| status.origin == ServiceOrigin::Cache)
+    );
     assert!(!dir.join("arcgis-catalog.json.tmp").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -229,5 +280,446 @@ fn arcgis_timeout_fails_without_cache() {
     assert!(outcome.layers.is_empty());
     assert_eq!(outcome.failed_services, 4);
     assert!(!outcome.complete);
+    assert_eq!(outcome.state, CatalogState::Failed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_cache_json(dir: &std::path::Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(dir.join("arcgis-catalog.json")).expect("cache");
+    serde_json::from_str(&text).expect("cache json")
+}
+
+fn write_cache_json(dir: &std::path::Path, value: &serde_json::Value) {
+    std::fs::write(
+        dir.join("arcgis-catalog.json"),
+        serde_json::to_string(value).expect("json"),
+    )
+    .expect("write cache");
+}
+
+fn arcgis_duplicate_service_json(service: &str) -> String {
+    json!({
+        "layers": [
+            {
+                "id": 1,
+                "name": format!("Capa {service} A"),
+                "geometryType": "esriGeometryPolygon",
+                "defaultVisibility": true
+            },
+            {
+                "id": 1,
+                "name": format!("Capa {service} B"),
+                "geometryType": "esriGeometryPolygon",
+                "defaultVisibility": true
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn arcgis_one_service_failure_is_partial_without_cache() {
+    let dir = temp_dir("arcgis-one-fail");
+    let server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        if service == "Exclusive_Restriction" {
+            Reply::status(500, "caido")
+        } else {
+            Reply::ok(arcgis_named_service_json("Capa", service, 1))
+        }
+    });
+    let client = ArcgisClient::with_config(&dir, Some(&server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let outcome = client.fetch_catalog_with_status(true);
+    assert_eq!(outcome.state, CatalogState::LivePartial);
+    assert_eq!(outcome.source, CatalogSource::Live);
+    assert!(!outcome.complete);
+    assert_eq!(outcome.failed_services, 1);
+    assert_eq!(outcome.cached_services, 0);
+    assert_eq!(outcome.layers.len(), 3);
+    assert!(
+        outcome
+            .layers
+            .iter()
+            .all(|layer| layer.service_id != "Exclusive_Restriction")
+    );
+    assert_eq!(
+        outcome
+            .services
+            .iter()
+            .filter(|status| status.origin == ServiceOrigin::Unavailable)
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcome
+            .services
+            .iter()
+            .filter(|status| status.origin == ServiceOrigin::Live)
+            .count(),
+        3
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_several_services_fail_then_partial_cache_is_recovered_after_restart() {
+    let dir = temp_dir("arcgis-several-fail");
+    let first_server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        if service == "General_Base" || service == "Celda" {
+            Reply::status(500, "caido")
+        } else {
+            Reply::ok(arcgis_named_service_json("Capa", service, 1))
+        }
+    });
+    let first = ArcgisClient::with_config(&dir, Some(&first_server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let partial = first.fetch_catalog_with_status(true);
+    assert_eq!(partial.state, CatalogState::LivePartial);
+    assert_eq!(partial.failed_services, 2);
+    assert_eq!(partial.cached_services, 0);
+    assert_eq!(partial.layers.len(), 2);
+    assert!(!partial.complete);
+
+    let down = MockServer::start(|_line: &str| Reply::status(500, "caido"));
+    let restarted = ArcgisClient::with_config(&dir, Some(&down.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let recovered = restarted.fetch_catalog_with_status(true);
+    assert_eq!(recovered.state, CatalogState::CachePartial);
+    assert_eq!(recovered.source, CatalogSource::Cache);
+    assert!(!recovered.complete);
+    assert_eq!(recovered.failed_services, 4);
+    assert_eq!(recovered.cached_services, 2);
+    assert_eq!(recovered.layers.len(), 2);
+    assert_eq!(
+        recovered
+            .services
+            .iter()
+            .filter(|status| status.origin == ServiceOrigin::Unavailable)
+            .count(),
+        2
+    );
+    assert_eq!(
+        recovered
+            .services
+            .iter()
+            .filter(|status| status.origin == ServiceOrigin::Cache)
+            .count(),
+        2
+    );
+    assert_eq!(
+        recovered
+            .layers
+            .iter()
+            .map(|layer| layer.synced_at.as_str())
+            .collect::<Vec<_>>(),
+        partial
+            .layers
+            .iter()
+            .map(|layer| layer.synced_at.as_str())
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_partial_query_preserves_complete_cache_and_dates_then_total_outage_recovers() {
+    let dir = temp_dir("arcgis-partial-preserves");
+    let first_server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        Reply::ok(arcgis_named_service_json("Capa", service, 1))
+    });
+    let first = ArcgisClient::with_config(&dir, Some(&first_server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let complete = first.fetch_catalog_with_status(true);
+    assert_eq!(complete.state, CatalogState::LiveComplete);
+    assert_eq!(complete.layers.len(), 4);
+
+    let mut raw = read_cache_json(&dir);
+    let original_saved_at = raw["saved_at"].as_str().expect("saved_at").to_string();
+    let original_complete_at = raw["last_complete_at"]
+        .as_str()
+        .expect("last_complete_at")
+        .to_string();
+    let old_date = "2020-01-01T00:00:00Z";
+    raw["services"]["General_Base"]["saved_at"] = json!(old_date);
+    for layer in raw["services"]["General_Base"]["layers"]
+        .as_array_mut()
+        .expect("layers")
+    {
+        layer["synced_at"] = json!(old_date);
+    }
+    for layer in raw["layers"].as_array_mut().expect("layers") {
+        if layer["service_id"] == "General_Base" {
+            layer["synced_at"] = json!(old_date);
+        }
+    }
+    write_cache_json(&dir, &raw);
+
+    let partial_server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        if service == "General_Base" {
+            Reply::status(500, "caido")
+        } else {
+            Reply::ok(arcgis_named_service_json("Nueva", service, 2))
+        }
+    });
+    let second =
+        ArcgisClient::with_config(&dir, Some(&partial_server.url()), Duration::from_secs(1))
+            .expect("cliente");
+    let partial = second.fetch_catalog_with_status(true);
+    assert_eq!(partial.state, CatalogState::LivePartial);
+    assert_eq!(partial.source, CatalogSource::Live);
+    assert!(!partial.complete);
+    assert_eq!(partial.failed_services, 1);
+    assert_eq!(partial.cached_services, 1);
+    assert_eq!(partial.layers.len(), 4);
+    let preserved = partial
+        .layers
+        .iter()
+        .find(|layer| layer.service_id == "General_Base")
+        .expect("capa en caché");
+    assert_eq!(preserved.name, "Capa General_Base");
+    assert_eq!(preserved.layer_id, 1);
+    assert_eq!(preserved.synced_at, old_date);
+    assert!(
+        partial
+            .layers
+            .iter()
+            .filter(|layer| layer.service_id != "General_Base")
+            .all(|layer| layer.name.starts_with("Nueva") && layer.layer_id == 2)
+    );
+    assert_eq!(
+        partial
+            .services
+            .iter()
+            .find(|status| status.service_id == "General_Base")
+            .and_then(|status| status.updated_at.as_deref()),
+        Some(old_date)
+    );
+
+    let after_partial = read_cache_json(&dir);
+    assert_eq!(
+        after_partial["saved_at"].as_str(),
+        Some(original_saved_at.as_str())
+    );
+    assert_eq!(
+        after_partial["last_complete_at"].as_str(),
+        Some(original_complete_at.as_str())
+    );
+    assert_eq!(
+        after_partial["services"]["General_Base"]["saved_at"].as_str(),
+        Some(old_date)
+    );
+    assert_eq!(
+        after_partial["services"]["General_Base"]["layers"][0]["synced_at"].as_str(),
+        Some(old_date)
+    );
+
+    let down = MockServer::start(|_line: &str| Reply::status(500, "caido"));
+    let restarted = ArcgisClient::with_config(&dir, Some(&down.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let outage = restarted.fetch_catalog_with_status(true);
+    assert_eq!(outage.state, CatalogState::CacheComplete);
+    assert_eq!(outage.source, CatalogSource::Cache);
+    assert!(!outage.complete);
+    assert_eq!(outage.failed_services, 4);
+    assert_eq!(outage.cached_services, 4);
+    assert_eq!(outage.layers.len(), 4);
+    assert_eq!(outage.saved_at, Some(original_saved_at));
+    assert_eq!(outage.last_complete_at, Some(original_complete_at));
+    let cached_general = outage
+        .layers
+        .iter()
+        .find(|layer| layer.service_id == "General_Base")
+        .expect("General_Base en caché");
+    assert_eq!(cached_general.synced_at, old_date);
+    assert_eq!(cached_general.name, "Capa General_Base");
+    assert!(
+        outage
+            .layers
+            .iter()
+            .filter(|layer| layer.service_id == "Cuadricula")
+            .all(|layer| layer.name == "Nueva Cuadricula")
+    );
+    assert_eq!(
+        outage
+            .services
+            .iter()
+            .find(|status| status.service_id == "General_Base")
+            .and_then(|status| status.updated_at.as_deref()),
+        Some(old_date)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_combine_does_not_duplicate_layers() {
+    let dir = temp_dir("arcgis-dedup");
+    let server = MockServer::start(|line: &str| {
+        Reply::ok(arcgis_duplicate_service_json(service_in_request(line)))
+    });
+    let client = ArcgisClient::with_config(&dir, Some(&server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let complete = client.fetch_catalog_with_status(true);
+    assert_eq!(complete.state, CatalogState::LiveComplete);
+    assert_eq!(complete.layers.len(), 4);
+    let unique: std::collections::BTreeSet<_> = complete
+        .layers
+        .iter()
+        .map(|layer| (layer.service_id.clone(), layer.layer_id))
+        .collect();
+    assert_eq!(unique.len(), complete.layers.len());
+
+    let mut raw = read_cache_json(&dir);
+    let duplicate = raw["services"]["General_Base"]["layers"][0].clone();
+    raw["services"]["General_Base"]["layers"]
+        .as_array_mut()
+        .expect("layers")
+        .push(duplicate.clone());
+    raw["layers"]
+        .as_array_mut()
+        .expect("layers")
+        .push(duplicate);
+    write_cache_json(&dir, &raw);
+
+    let partial_server = MockServer::start(|line: &str| {
+        let service = service_in_request(line);
+        if service == "General_Base" {
+            Reply::status(500, "caido")
+        } else {
+            Reply::ok(arcgis_named_service_json("Nueva", service, 2))
+        }
+    });
+    let second =
+        ArcgisClient::with_config(&dir, Some(&partial_server.url()), Duration::from_secs(1))
+            .expect("cliente");
+    let partial = second.fetch_catalog_with_status(true);
+    assert_eq!(partial.state, CatalogState::LivePartial);
+    assert_eq!(partial.layers.len(), 4);
+    let unique: std::collections::BTreeSet<_> = partial
+        .layers
+        .iter()
+        .map(|layer| (layer.service_id.clone(), layer.layer_id))
+        .collect();
+    assert_eq!(unique.len(), partial.layers.len());
+    assert_eq!(
+        partial
+            .services
+            .iter()
+            .find(|status| status.service_id == "General_Base")
+            .map(|status| status.layer_count),
+        Some(1)
+    );
+
+    let down = MockServer::start(|_line: &str| Reply::status(500, "caido"));
+    let restarted = ArcgisClient::with_config(&dir, Some(&down.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let recovered = restarted.fetch_catalog_with_status(true);
+    assert_eq!(recovered.state, CatalogState::CacheComplete);
+    assert_eq!(recovered.layers.len(), 4);
+    let unique: std::collections::BTreeSet<_> = recovered
+        .layers
+        .iter()
+        .map(|layer| (layer.service_id.clone(), layer.layer_id))
+        .collect();
+    assert_eq!(unique.len(), recovered.layers.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_legacy_cache_is_normalized_and_preserves_dates_after_restart() {
+    let dir = temp_dir("arcgis-legacy");
+    let server = MockServer::start(|line: &str| {
+        Reply::ok(arcgis_named_service_json(
+            "Capa",
+            service_in_request(line),
+            1,
+        ))
+    });
+    let client = ArcgisClient::with_config(&dir, Some(&server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let complete = client.fetch_catalog_with_status(true);
+    assert_eq!(complete.state, CatalogState::LiveComplete);
+
+    let mut raw = read_cache_json(&dir);
+    let old_saved_at = "2019-05-05T00:00:00Z";
+    let old_layer_date = "2019-05-04T12:30:00Z";
+    raw["saved_at"] = json!(old_saved_at);
+    raw.as_object_mut().expect("objeto").remove("services");
+    raw.as_object_mut()
+        .expect("objeto")
+        .remove("last_complete_at");
+    for layer in raw["layers"].as_array_mut().expect("layers") {
+        layer["synced_at"] = json!(old_layer_date);
+    }
+    write_cache_json(&dir, &raw);
+
+    let down = MockServer::start(|_line: &str| Reply::status(500, "caido"));
+    let restarted = ArcgisClient::with_config(&dir, Some(&down.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let recovered = restarted.fetch_catalog_with_status(true);
+    assert_eq!(recovered.state, CatalogState::CacheComplete);
+    assert_eq!(recovered.source, CatalogSource::Cache);
+    assert_eq!(recovered.layers.len(), 4);
+    assert_eq!(recovered.saved_at.as_deref(), Some(old_saved_at));
+    assert_eq!(recovered.cached_services, 4);
+    assert!(
+        recovered
+            .layers
+            .iter()
+            .all(|layer| layer.synced_at == old_layer_date)
+    );
+    assert!(recovered.services.iter().all(|status| {
+        status.origin == ServiceOrigin::Cache
+            && status.updated_at.as_deref() == Some(old_layer_date)
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arcgis_memory_cache_is_reported_as_cache_not_fresh_complete() {
+    let dir = temp_dir("arcgis-memory");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let server = MockServer::start(move |line: &str| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Reply::ok(arcgis_named_service_json(
+            "Capa",
+            service_in_request(line),
+            1,
+        ))
+    });
+    let client = ArcgisClient::with_config(&dir, Some(&server.url()), Duration::from_secs(1))
+        .expect("cliente");
+    let first = client.fetch_catalog_with_status(true);
+    assert_eq!(first.state, CatalogState::LiveComplete);
+    assert_eq!(first.source, CatalogSource::Live);
+    assert!(first.complete);
+    let requests_after_live = hits.load(Ordering::Relaxed);
+    assert_eq!(requests_after_live, 4);
+
+    let second = client.fetch_catalog_with_status(false);
+    assert_eq!(hits.load(Ordering::Relaxed), requests_after_live);
+    assert_eq!(second.state, CatalogState::CacheComplete);
+    assert_eq!(second.source, CatalogSource::Cache);
+    assert!(!second.complete);
+    assert_eq!(second.saved_at, first.saved_at);
+    assert_eq!(second.last_complete_at, first.last_complete_at);
+    assert_eq!(second.layers.len(), first.layers.len());
+    assert!(
+        second
+            .layers
+            .iter()
+            .zip(&first.layers)
+            .all(|(cached, live)| cached.synced_at == live.synced_at && cached.name == live.name)
+    );
+    assert!(
+        second
+            .services
+            .iter()
+            .all(|status| status.origin == ServiceOrigin::Cache)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

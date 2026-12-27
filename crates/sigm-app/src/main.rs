@@ -35,7 +35,7 @@ use sigm_core::{
 use sigm_data::{Db, DbInfo, FeatureRecord, LayerAvailability};
 use sigm_map::Viewport;
 use sigm_sources::anm::{ANM_LAYERS, AnmClient, AnmProgress, Phase, layer_def};
-use sigm_sources::arcgis::{ArcgisClient, CatalogSource, WaybackClient, WaybackRelease};
+use sigm_sources::arcgis::{ArcgisClient, CatalogState, WaybackClient, WaybackRelease};
 use walkers::{HttpTiles, Map, MapMemory, PmTiles, Position, Tiles, lon_lat};
 
 use anm_sync::{AnmStore, LayerStatus, SyncEvent, freshness_label, spawn_sync};
@@ -2373,31 +2373,12 @@ impl SigmApp {
                 }
             });
         });
-        if self.arcgis.catalog_source == CatalogSource::Cache {
+        if let Some(warning) = self.arcgis.catalog_warning() {
+            ui.label(egui::RichText::new(warning).color(theme::ACCENT).small());
+        } else if self.arcgis.catalog_state == CatalogState::LiveComplete
+            && !self.arcgis.catalog.is_empty()
+        {
             let saved_at = self.arcgis.catalog_saved_at.as_deref().unwrap_or("—");
-            ui.label(
-                egui::RichText::new(format!(
-                    "Catálogo en caché (guardado {saved_at}). No se pudo contactar ArcGIS; se muestran capas almacenadas."
-                ))
-                .color(theme::ACCENT)
-                .small(),
-            );
-        } else if self.arcgis.catalog_failed_services > 0 {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Catálogo parcial: {} servicios sin respuesta.",
-                    self.arcgis.catalog_failed_services
-                ))
-                .color(theme::ACCENT)
-                .small(),
-            );
-        } else if !self.arcgis.catalog.is_empty() {
-            let saved_at = self
-                .arcgis
-                .catalog
-                .first()
-                .map(|meta| meta.synced_at.as_str())
-                .unwrap_or("—");
             ui.weak(
                 egui::RichText::new(format!("Catálogo en vivo · última consulta {saved_at}"))
                     .small(),
