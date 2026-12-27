@@ -11,6 +11,7 @@ const TOP_PAD: u32 = 8;
 const BOTTOM_PAD: u32 = 4;
 const MARGIN_X_PER_SCALE: u32 = 10;
 const MAX_META_LINES: usize = 2;
+const MIN_EXPANDED_WIDTH: u32 = 160;
 
 fn char_width(scale: u32) -> u32 {
     text_width(" ", scale).max(1)
@@ -109,7 +110,8 @@ fn meta_text(title: &str, attribution: &str, generated_at: &str) -> String {
 
 /// Altura necesaria para el texto legal (y hasta dos lineas de metadatos opcionales) en una
 /// imagen de ancho `width`. Es una cota superior: `draw_footer` ajusta la banda al numero
-/// real de lineas de metadatos y puede compactarla si la altura de la imagen es limitada.
+/// real de lineas de metadatos y puede compactarla si la altura es limitada. Si ni asi cabe,
+/// amplia el lienzo en lugar de recortar el aviso legal.
 pub fn footer_height(width: u32, include_meta: bool) -> u32 {
     let scale = preferred_scale(width);
     let margin_x = margin_for(width, scale);
@@ -126,6 +128,8 @@ struct FooterLayout {
     meta_lines: Vec<String>,
     notice_lines: Vec<String>,
     band_h: u32,
+    canvas_width: u32,
+    expanded: bool,
 }
 
 fn try_layout(
@@ -182,6 +186,8 @@ fn try_layout(
                         meta_lines,
                         notice_lines,
                         band_h: needed,
+                        canvas_width: width,
+                        expanded: false,
                     });
                 }
             }
@@ -190,29 +196,72 @@ fn try_layout(
     None
 }
 
+fn expanded_layout(width: u32, include_meta: bool, meta: &str) -> FooterLayout {
+    let scale = preferred_scale(width);
+    let margin_x = margin_for(width, scale);
+    let max_text_w = text_area_width(width, margin_x);
+    let notice_lines = wrap_text_to_width(LEGAL_NOTICE, max_text_w, scale);
+    let meta_lines: Vec<String> = if include_meta {
+        wrap_text_to_width(meta, max_text_w, scale)
+            .into_iter()
+            .take(MAX_META_LINES)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let line_h = normal_line_height(scale);
+    let band_h = required_height(meta_lines.len() + notice_lines.len(), line_h);
+    FooterLayout {
+        scale,
+        margin_x,
+        line_h,
+        meta_lines,
+        notice_lines,
+        band_h,
+        canvas_width: width,
+        expanded: true,
+    }
+}
+
+/// Construye el layout del pie. Si ningun modo cabe en `width`x`height`, devuelve un layout
+/// marcado como `expanded` calculado sobre un lienzo ampliado (ancho minimo legible y altura
+/// suficiente) para conservar el aviso legal completo sin truncar lineas.
 fn build_layout(width: u32, height: u32, include_meta: bool, meta: &str) -> FooterLayout {
     for compact in [false, true] {
         if let Some(layout) = try_layout(width, height, include_meta, meta, compact) {
             return layout;
         }
     }
-    // Ultimo recurso: ni siquiera con interlineado compacto cabe el aviso completo.
-    // Se dibuja lo que quepa dentro de la imagen, sin salir de sus limites.
-    let scale = 1;
-    let line_h = compact_line_height(scale);
-    let notice_lines = wrap_text_to_width(LEGAL_NOTICE, width, scale);
-    let needed = required_height(notice_lines.len(), line_h);
-    FooterLayout {
-        scale,
-        margin_x: 0,
-        line_h,
-        meta_lines: Vec::new(),
-        notice_lines,
-        band_h: needed.min(height),
+    // Ni siquiera con interlineado compacto cabe el aviso completo: se amplia el lienzo.
+    let canvas_width = width.max(MIN_EXPANDED_WIDTH);
+    expanded_layout(canvas_width, include_meta, meta)
+}
+
+fn draw_band(img: &mut RgbaImage, layout: &FooterLayout, top: u32, canvas_height: u32) {
+    let width = img.width();
+    for y in top..canvas_height {
+        for x in 0..width {
+            img.put_pixel(x, y, FOOTER_BG);
+        }
+    }
+    for x in 0..width {
+        img.put_pixel(x, top, FOOTER_ACCENT);
+    }
+    let mut y = top + TOP_PAD;
+    for line in &layout.meta_lines {
+        draw_text(img, layout.margin_x, y, line, layout.scale, FOOTER_TEXT);
+        y += layout.line_h;
+    }
+    for line in &layout.notice_lines {
+        draw_text(img, layout.margin_x, y, line, layout.scale, FOOTER_TEXT);
+        y += layout.line_h;
     }
 }
 
-/// Dibuja la banda de pie con el aviso legal (siempre) y metadatos opcionales.
+/// Dibuja la banda de pie con el aviso legal (siempre) y metadatos opcionales. Si el aviso
+/// completo no cabe en las dimensiones actuales, amplia la imagen por la derecha y/o debajo,
+/// conserva la imagen original en la esquina superior izquierda y rellena el resto con
+/// `FOOTER_BG`.
 pub fn draw_footer(
     img: &mut RgbaImage,
     title: &str,
@@ -222,42 +271,29 @@ pub fn draw_footer(
 ) {
     let width = img.width();
     let height = img.height();
-    if width == 0 || height == 0 {
-        return;
-    }
     let meta = if include_meta {
         meta_text(title, attribution, generated_at)
     } else {
         String::new()
     };
     let layout = build_layout(width, height, include_meta, &meta);
+    if layout.expanded {
+        let canvas_width = layout.canvas_width;
+        let canvas_height = height.saturating_add(layout.band_h);
+        let mut canvas = RgbaImage::from_pixel(canvas_width, canvas_height, FOOTER_BG);
+        for y in 0..height {
+            for x in 0..width {
+                canvas.put_pixel(x, y, *img.get_pixel(x, y));
+            }
+        }
+        *img = canvas;
+        draw_band(img, &layout, height, canvas_height);
+        return;
+    }
     let max_band_h = footer_height(width, include_meta).min(height);
     let band_h = layout.band_h.min(max_band_h);
-    let top = height - band_h;
-    for y in top..height {
-        for x in 0..width {
-            img.put_pixel(x, y, FOOTER_BG);
-        }
-    }
-    for x in 0..width {
-        img.put_pixel(x, top, FOOTER_ACCENT);
-    }
-    let glyph_h = (GLYPH_H as u32) * layout.scale;
-    let mut y = top + TOP_PAD;
-    for line in &layout.meta_lines {
-        if y + glyph_h > height {
-            break;
-        }
-        draw_text(img, layout.margin_x, y, line, layout.scale, FOOTER_TEXT);
-        y += layout.line_h;
-    }
-    for line in &layout.notice_lines {
-        if y + glyph_h > height {
-            break;
-        }
-        draw_text(img, layout.margin_x, y, line, layout.scale, FOOTER_TEXT);
-        y += layout.line_h;
-    }
+    let top = height.saturating_sub(band_h);
+    draw_band(img, &layout, top, height);
 }
 
 #[cfg(test)]
@@ -302,6 +338,21 @@ mod tests {
     ) -> (RgbaImage, FooterLayout) {
         let meta = meta_text(title, attribution, DATE);
         let layout = build_layout(width, height, include_meta, &meta);
+        let canvas_width = if layout.expanded {
+            layout.canvas_width
+        } else {
+            width
+        };
+        let canvas_height = if layout.expanded {
+            height + layout.band_h
+        } else {
+            height
+        };
+        let top = if layout.expanded {
+            height
+        } else {
+            height - layout.band_h
+        };
         let expected: String = LEGAL_NOTICE
             .chars()
             .filter(|ch| !ch.is_whitespace())
@@ -317,7 +368,7 @@ mod tests {
             layout.notice_lines.iter().all(|line| !line.is_empty()),
             "{label}: hay lineas legales vacias"
         );
-        let max_text_w = text_area_width(width, layout.margin_x);
+        let max_text_w = text_area_width(canvas_width, layout.margin_x);
         assert!(max_text_w > 0, "{label}: area de texto nula");
         for line in &layout.notice_lines {
             assert!(
@@ -328,24 +379,30 @@ mod tests {
         let total_lines = layout.meta_lines.len() + layout.notice_lines.len();
         let needed = required_height(total_lines, layout.line_h);
         assert!(
-            needed <= height,
-            "{label}: banda requerida {needed} supera altura {height}"
+            needed <= canvas_height,
+            "{label}: banda requerida {needed} supera altura {canvas_height}"
         );
         assert_eq!(layout.band_h, needed, "{label}: band_h inconsistente");
 
         let mut img = RgbaImage::from_pixel(width, height, BG);
         draw_footer(&mut img, title, attribution, DATE, include_meta);
-        let top = height - layout.band_h;
+        assert_eq!(
+            img.dimensions(),
+            (canvas_width, canvas_height),
+            "{label}: dimensiones inesperadas tras dibujar pie"
+        );
         assert_eq!(
             *img.get_pixel(0, top),
             FOOTER_ACCENT,
             "{label}: falta linea de acento en la banda"
         );
-        assert_eq!(
-            *img.get_pixel(0, top - 1),
-            BG,
-            "{label}: la banda invade pixeles fuera de su altura"
-        );
+        if top > 0 {
+            assert_eq!(
+                *img.get_pixel(0, top - 1),
+                BG,
+                "{label}: la banda invade pixeles fuera de su altura"
+            );
+        }
 
         let mut y = top + TOP_PAD;
         for (index, line) in layout.meta_lines.iter().enumerate() {
@@ -372,8 +429,8 @@ mod tests {
         }
         let last_bottom = y - layout.line_h + (GLYPH_H as u32) * layout.scale;
         assert!(
-            last_bottom <= height,
-            "{label}: ultima linea legal fuera de la imagen ({last_bottom} > {height})"
+            last_bottom <= canvas_height,
+            "{label}: ultima linea legal fuera de la imagen ({last_bottom} > {canvas_height})"
         );
         (img, layout)
     }
@@ -552,12 +609,190 @@ mod tests {
         assert_eq!(wide_short.notice_lines.len(), 1);
     }
 
+    fn assert_complete_notice(label: &str, layout: &FooterLayout, canvas_width: u32) {
+        let expected: String = LEGAL_NOTICE
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        let actual: String = layout
+            .notice_lines
+            .iter()
+            .flat_map(|line| line.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert_eq!(actual, expected, "{label}: el aviso legal no esta completo");
+        assert!(
+            layout.notice_lines.iter().all(|line| !line.is_empty()),
+            "{label}: hay lineas legales vacias"
+        );
+        let max_text_w = text_area_width(canvas_width, layout.margin_x);
+        assert!(max_text_w > 0, "{label}: area de texto nula");
+        for line in layout.meta_lines.iter().chain(layout.notice_lines.iter()) {
+            assert!(
+                text_width(line, layout.scale) <= max_text_w,
+                "{label}: linea excede el ancho: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_and_narrow_images_expand_canvas_and_preserve_original() {
+        let (title, attribution) = two_line_meta();
+        let cases = [
+            (1, 1),
+            (7, 10),
+            (30, 20),
+            (60, 40),
+            (120, 50),
+            (300, 60),
+            (320, 40),
+        ];
+        for include_meta in [true, false] {
+            for (width, height) in cases {
+                let label = format!("{width}x{height} meta={include_meta}");
+                let meta = meta_text(title, attribution, DATE);
+                let layout = build_layout(width, height, include_meta, &meta);
+                assert!(layout.expanded, "{label}: debio ampliar el lienzo");
+                let canvas_width = layout.canvas_width;
+                let canvas_height = height + layout.band_h;
+                let expected_width = width.max(MIN_EXPANDED_WIDTH);
+                assert_eq!(canvas_width, expected_width, "{label}: ancho inesperado");
+                assert!(canvas_height > height, "{label}: debio crecer en altura");
+                assert_complete_notice(&label, &layout, canvas_width);
+
+                let original = RgbaImage::from_fn(width, height, |x, y| {
+                    Rgba([
+                        ((x * 37 + y * 11) % 180) as u8,
+                        ((y * 29 + x * 7) % 200) as u8,
+                        77,
+                        255,
+                    ])
+                });
+                let mut img = original.clone();
+                draw_footer(&mut img, title, attribution, DATE, include_meta);
+                assert_eq!(
+                    img.dimensions(),
+                    (canvas_width, canvas_height),
+                    "{label}: dimensiones inesperadas"
+                );
+                for y in 0..height {
+                    for x in 0..width {
+                        assert_eq!(
+                            img.get_pixel(x, y),
+                            original.get_pixel(x, y),
+                            "{label}: se altero la imagen original en ({x},{y})"
+                        );
+                    }
+                }
+                if canvas_width > width && height > 0 {
+                    for y in 0..height {
+                        for x in width..canvas_width {
+                            assert_eq!(
+                                *img.get_pixel(x, y),
+                                FOOTER_BG,
+                                "{label}: relleno lateral incorrecto en ({x},{y})"
+                            );
+                        }
+                    }
+                }
+
+                let glyph_h = (GLYPH_H as u32) * layout.scale;
+                assert_eq!(*img.get_pixel(0, height), FOOTER_ACCENT);
+                let mut y = height + TOP_PAD;
+                for (index, line) in layout.meta_lines.iter().enumerate() {
+                    assert!(
+                        y + glyph_h <= canvas_height,
+                        "{label}: metadatos {index} fuera de limites"
+                    );
+                    let lit = count_lit_rect(
+                        &img,
+                        layout.margin_x,
+                        y,
+                        text_width(line, layout.scale),
+                        glyph_h,
+                    );
+                    assert!(lit > 0, "{label}: metadatos {index} no dibujados");
+                    y += layout.line_h;
+                }
+                for (index, line) in layout.notice_lines.iter().enumerate() {
+                    assert!(
+                        y + glyph_h <= canvas_height,
+                        "{label}: linea legal {index} fuera de limites"
+                    );
+                    let lit = count_lit_rect(
+                        &img,
+                        layout.margin_x,
+                        y,
+                        text_width(line, layout.scale),
+                        glyph_h,
+                    );
+                    assert!(lit > 0, "{label}: linea legal {index} no dibujada");
+                    y += layout.line_h;
+                }
+                let last_bottom = y - layout.line_h + glyph_h;
+                assert!(
+                    last_bottom <= canvas_height,
+                    "{label}: ultima linea fuera de la imagen"
+                );
+                assert_eq!(
+                    layout.band_h,
+                    required_height(
+                        layout.meta_lines.len() + layout.notice_lines.len(),
+                        layout.line_h
+                    ),
+                    "{label}: band_h inconsistente"
+                );
+            }
+        }
+    }
+
     #[test]
     fn tiny_images_never_panic_or_exceed_bounds() {
+        let (title, attribution) = two_line_meta();
+        let meta = meta_text(title, attribution, DATE);
         for (width, height) in [(0, 0), (1, 1), (7, 10), (30, 20), (60, 40), (300, 60)] {
+            let label = format!("tiny {width}x{height}");
+            let layout = build_layout(width, height, true, &meta);
+            assert!(layout.expanded, "{label}: debio ampliar el lienzo");
+            let expected_width = width.max(MIN_EXPANDED_WIDTH);
+            let expected_height = height + layout.band_h;
+            assert_eq!(
+                layout.canvas_width, expected_width,
+                "{label}: ancho inesperado"
+            );
+            assert!(expected_height > height, "{label}: debio crecer en altura");
+            assert_complete_notice(&label, &layout, expected_width);
+
             let mut img = RgbaImage::from_pixel(width, height, BG);
-            draw_footer(&mut img, "Mapa", "ANM", DATE, true);
-            assert_eq!(img.dimensions(), (width, height));
+            draw_footer(&mut img, title, attribution, DATE, true);
+            assert_eq!(
+                img.dimensions(),
+                (expected_width, expected_height),
+                "{label}: dimensiones inesperadas"
+            );
+            let glyph_h = (GLYPH_H as u32) * layout.scale;
+            let mut y = height + TOP_PAD;
+            for (index, line) in layout
+                .meta_lines
+                .iter()
+                .chain(layout.notice_lines.iter())
+                .enumerate()
+            {
+                assert!(
+                    y + glyph_h <= expected_height,
+                    "{label}: linea {index} fuera de limites"
+                );
+                let lit = count_lit_rect(
+                    &img,
+                    layout.margin_x,
+                    y,
+                    text_width(line, layout.scale),
+                    glyph_h,
+                );
+                assert!(lit > 0, "{label}: linea {index} no dibujada");
+                y += layout.line_h;
+            }
+            assert!(y - layout.line_h + glyph_h <= expected_height);
         }
     }
 }
